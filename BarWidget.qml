@@ -193,6 +193,15 @@ BarWidget {
 
   onPopupOpenChanged: if (popupOpen && !tool.running) refresh()
 
+  // omarchy-shell io.github.themridul.leash toggle (or open / close), e.g. for a keybinding.
+  ShellIpc {
+    target: root.moduleName
+
+    function open() { root.popupOpen = true }
+    function close() { root.popupOpen = false }
+    function toggle() { root.popupOpen = !root.popupOpen }
+  }
+
   // DPI fields send their value once typing pauses, not on every step.
   property var pendingDpi: ({})
   function queueDpi(stage, value) {
