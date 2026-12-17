@@ -1,0 +1,4 @@
+# leash: let the user logged in at the seat open the daWg Slay 50's vendor
+# settings interface (interface 2). Mouse movement and clicks are untouched.
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="089d", ATTRS{idProduct}=="062f", ENV{ID_USB_INTERFACE_NUM}=="02", TAG+="uaccess"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="088d", ATTRS{idProduct}=="062e", ENV{ID_USB_INTERFACE_NUM}=="02", TAG+="uaccess"

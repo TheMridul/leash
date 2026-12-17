@@ -1,0 +1,10 @@
+[package]
+name = "leash"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/TheMridul/leash"
+description = "Battery and settings for the daWg Slay 50 mouse on Linux"
+
+[dependencies]
+
