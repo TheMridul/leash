@@ -88,7 +88,21 @@ pub fn listen(path: &Path, timeout: Duration) -> Result<Observation, Error> {
     }
 }
 
+unsafe extern "C" {
+    fn prctl(option: i32, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> i32;
+}
+
+/// Ends this process when its parent exits, so a restarted bar never leaves
+/// an orphaned watcher behind.
+fn exit_with_parent() {
+    const PR_SET_PDEATHSIG: i32 = 1;
+    const SIGTERM: u64 = 15;
+    // SAFETY: prctl(PR_SET_PDEATHSIG) takes plain integers and touches no memory.
+    unsafe { prctl(PR_SET_PDEATHSIG, SIGTERM, 0, 0, 0) };
+}
+
 pub fn watch(path: &Path, mut on_observation: impl FnMut(Observation)) -> Result<(), Error> {
+    exit_with_parent();
     let mut file = open(path)?;
     loop {
         match read_until_status(&mut file, Duration::from_secs(24 * 60 * 60)) {
