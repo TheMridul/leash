@@ -1,6 +1,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -12,12 +13,16 @@ use crate::settings;
 // the wired ID has not been tested on hardware).
 const DEVICE_IDS: [&str; 2] = ["0003:089D:062F", "0003:088D:062E"];
 const INTERFACE_MARKER: &str = ":1.2/";
+const DEV_DIR: &str = "/dev";
+const SYSFS_HIDRAW: &str = "/sys/class/hidraw";
 
 #[derive(Debug)]
 pub enum Error {
     NotFound,
     Ambiguous(Vec<PathBuf>),
     PermissionDenied(PathBuf),
+    /// The path is not the receiver's vendor hidraw node, so nothing is sent to it.
+    NotReceiver(PathBuf, &'static str),
     Io(io::Error),
     Timeout,
     Protocol(DecodeError),
@@ -37,20 +42,18 @@ impl From<DecodeError> for Error {
 
 pub fn discover(explicit: Option<&Path>) -> Result<PathBuf, Error> {
     if let Some(path) = explicit {
-        return verify_path(path)
-            .then(|| path.to_path_buf())
-            .ok_or(Error::NotFound);
+        return resolve(path, Path::new(DEV_DIR), Path::new(SYSFS_HIDRAW)).map(|node| node.path);
     }
 
     let mut matches = Vec::new();
-    let entries = fs::read_dir("/sys/class/hidraw").map_err(Error::Io)?;
+    let entries = fs::read_dir(SYSFS_HIDRAW).map_err(Error::Io)?;
     for entry in entries.flatten() {
         let Ok(target) = fs::canonicalize(entry.path()) else {
             continue;
         };
         let text = target.to_string_lossy().to_ascii_uppercase();
         if is_vendor_interface(&text) {
-            matches.push(PathBuf::from("/dev").join(entry.file_name()));
+            matches.push(PathBuf::from(DEV_DIR).join(entry.file_name()));
         }
     }
 
@@ -61,23 +64,119 @@ pub fn discover(explicit: Option<&Path>) -> Result<PathBuf, Error> {
     }
 }
 
-fn verify_path(path: &Path) -> bool {
-    let Some(name) = path.file_name() else {
-        return false;
-    };
-    let Ok(target) = fs::canonicalize(Path::new("/sys/class/hidraw").join(name)) else {
-        return false;
-    };
-    let text = target.to_string_lossy().to_ascii_uppercase();
-    is_vendor_interface(&text)
-}
-
 fn is_vendor_interface(sysfs_path: &str) -> bool {
     DEVICE_IDS.iter().any(|id| sysfs_path.contains(id)) && sysfs_path.contains(INTERFACE_MARKER)
 }
 
+/// A hidraw node that sysfs lists as the receiver's settings interface, with
+/// the device number the kernel gave it.
+#[derive(Debug)]
+struct Node {
+    path: PathBuf,
+    major: u64,
+    minor: u64,
+}
+
+/// Checks `path` against sysfs before anything opens it. Symlinks are
+/// resolved first, so the name that gets checked is the node that would be
+/// opened: it has to be `/dev/hidrawN`, and sysfs has to list `hidrawN` as
+/// interface 2 of a supported receiver.
+fn resolve(path: &Path, dev_dir: &Path, sysfs: &Path) -> Result<Node, Error> {
+    let rejected = |reason| Error::NotReceiver(path.to_path_buf(), reason);
+    let canonical = match fs::canonicalize(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Err(Error::NotFound),
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            return Err(Error::PermissionDenied(path.to_path_buf()));
+        }
+        result => result?,
+    };
+    if canonical.parent() != Some(fs::canonicalize(dev_dir)?.as_path()) {
+        return Err(rejected("it is not a node in /dev"));
+    }
+    let name = canonical
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| is_hidraw_name(name))
+        .ok_or_else(|| rejected("it is not a hidraw node"))?;
+
+    let entry = sysfs.join(name);
+    let target = fs::canonicalize(&entry).map_err(|_| rejected("sysfs does not list it"))?;
+    if !is_vendor_interface(&target.to_string_lossy().to_ascii_uppercase()) {
+        return Err(rejected(
+            "it is not the daWg Slay 50 receiver's settings interface",
+        ));
+    }
+    let number = fs::read_to_string(entry.join("dev"))?;
+    let (major, minor) =
+        parse_dev_number(&number).ok_or_else(|| rejected("sysfs gave no device number for it"))?;
+    Ok(Node {
+        path: canonical,
+        major,
+        minor,
+    })
+}
+
+fn is_hidraw_name(name: &str) -> bool {
+    name.strip_prefix("hidraw")
+        .is_some_and(|index| !index.is_empty() && index.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Parses a sysfs `dev` attribute, `MAJOR:MINOR`.
+fn parse_dev_number(text: &str) -> Option<(u64, u64)> {
+    let (major, minor) = text.trim().split_once(':')?;
+    Some((major.parse().ok()?, minor.parse().ok()?))
+}
+
+// glibc's encoding of dev_t, which Linux uses on every architecture.
+fn dev_major(rdev: u64) -> u64 {
+    ((rdev >> 8) & 0xfff) | ((rdev >> 32) & !0xfff)
+}
+
+fn dev_minor(rdev: u64) -> u64 {
+    (rdev & 0xff) | ((rdev >> 12) & !0xff)
+}
+
+/// True only for a character device with exactly the node's device number.
+fn is_node(metadata: &fs::Metadata, node: &Node) -> bool {
+    metadata.file_type().is_char_device()
+        && dev_major(metadata.rdev()) == node.major
+        && dev_minor(metadata.rdev()) == node.minor
+}
+
+/// Opens the receiver's hidraw node, refusing anything else. The path is
+/// checked against sysfs and stat'ed before the open, so a regular file, FIFO
+/// or other device is never opened, and the open file is checked again with
+/// fstat, so a node swapped in between the two checks is caught before any
+/// read or write.
+fn open_node(path: &Path, write: bool, dev_dir: &Path, sysfs: &Path) -> Result<File, Error> {
+    let node = resolve(path, dev_dir, sysfs)?;
+    if !is_node(&fs::symlink_metadata(&node.path)?, &node) {
+        return Err(Error::NotReceiver(
+            path.to_path_buf(),
+            "it is not the character device sysfs lists for it",
+        ));
+    }
+    let file = match OpenOptions::new().read(true).write(write).open(&node.path) {
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            return Err(Error::PermissionDenied(path.to_path_buf()));
+        }
+        result => result?,
+    };
+    if !is_node(&file.metadata()?, &node) {
+        return Err(Error::NotReceiver(
+            path.to_path_buf(),
+            "it changed into a different file while it was being opened",
+        ));
+    }
+    Ok(file)
+}
+
+fn open_verified(path: &Path, write: bool) -> Result<File, Error> {
+    open_node(path, write, Path::new(DEV_DIR), Path::new(SYSFS_HIDRAW))
+}
+
 pub fn listen(path: &Path, timeout: Duration) -> Result<Observation, Error> {
-    let mut file = open(path)?;
+    let mut file = open_verified(path, false)?;
     let deadline = Instant::now() + timeout;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -103,24 +202,13 @@ fn exit_with_parent() {
 
 pub fn watch(path: &Path, mut on_observation: impl FnMut(Observation)) -> Result<(), Error> {
     exit_with_parent();
-    let mut file = open(path)?;
+    let mut file = open_verified(path, false)?;
     loop {
         match read_until_status(&mut file, Duration::from_secs(24 * 60 * 60)) {
             Ok(observation) => on_observation(observation),
             Err(Error::Timeout) => continue,
             Err(error) => return Err(error),
         }
-    }
-}
-
-fn open(path: &Path) -> Result<File, Error> {
-    let result = OpenOptions::new().read(true).open(path);
-    match result {
-        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-            Err(Error::PermissionDenied(path.to_path_buf()))
-        }
-        Err(error) => Err(Error::Io(error)),
-        Ok(file) => Ok(file),
     }
 }
 
@@ -169,12 +257,7 @@ pub struct Session {
 
 impl Session {
     pub fn open(path: &Path) -> Result<Self, Error> {
-        let file = match OpenOptions::new().read(true).write(true).open(path) {
-            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-                return Err(Error::PermissionDenied(path.to_path_buf()));
-            }
-            result => result.map_err(Error::Io)?,
-        };
+        let file = open_verified(path, true)?;
         let mut session = Self { file };
         session.drain()?;
         Ok(session)
@@ -301,6 +384,122 @@ mod tests {
             result,
             Ok(Observation::Battery(crate::domain::BatteryStatus { percentage: 55, .. }))
         ));
+    }
+
+    /// A scratch directory with a fake `/dev` and `/sys/class/hidraw`, where
+    /// `hidraw7` is listed as the receiver's interface 2 with device 1:3.
+    struct Fixture {
+        root: PathBuf,
+        dev: PathBuf,
+        sysfs: PathBuf,
+    }
+
+    impl Fixture {
+        fn new(name: &str, vendor: &str) -> Self {
+            let root = std::env::temp_dir().join(format!("leash-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&root);
+            let dev = root.join("dev");
+            let sysfs = root.join("sys/class/hidraw");
+            let device = root.join(format!(
+                "sys/devices/pci0000:00/usb1/1-1/1-1:1.2/{vendor}.0003/hidraw/hidraw7"
+            ));
+            fs::create_dir_all(&dev).unwrap();
+            fs::create_dir_all(&sysfs).unwrap();
+            fs::create_dir_all(&device).unwrap();
+            fs::write(device.join("dev"), "1:3\n").unwrap();
+            std::os::unix::fs::symlink(&device, sysfs.join("hidraw7")).unwrap();
+            Self { root, dev, sysfs }
+        }
+
+        fn open(&self, path: &Path) -> Result<File, Error> {
+            open_node(path, true, &self.dev, &self.sysfs)
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn refused(result: Result<File, Error>) -> bool {
+        matches!(result, Err(Error::NotReceiver(..)))
+    }
+
+    #[test]
+    fn regular_file_with_a_listed_name_is_refused() {
+        let fixture = Fixture::new("regular", "0003:089D:062F");
+        let node = fixture.dev.join("hidraw7");
+        fs::write(&node, "keep").unwrap();
+
+        assert!(refused(fixture.open(&node)));
+        assert_eq!(fs::read_to_string(&node).unwrap(), "keep");
+    }
+
+    #[test]
+    fn symlink_to_an_unrelated_file_is_refused() {
+        let fixture = Fixture::new("symlink", "0003:089D:062F");
+        let notes = fixture.root.join("notes.txt");
+        fs::write(&notes, "keep").unwrap();
+        let link = fixture.dev.join("hidraw7");
+        std::os::unix::fs::symlink(&notes, &link).unwrap();
+
+        assert!(refused(fixture.open(&link)));
+        assert_eq!(fs::read_to_string(&notes).unwrap(), "keep");
+    }
+
+    #[test]
+    fn hidraw_name_outside_dev_is_refused() {
+        let fixture = Fixture::new("outside", "0003:089D:062F");
+        let elsewhere = fixture.root.join("hidraw7");
+        fs::write(&elsewhere, "keep").unwrap();
+
+        assert!(refused(fixture.open(&elsewhere)));
+    }
+
+    #[test]
+    fn other_vendor_in_sysfs_is_refused() {
+        let fixture = Fixture::new("vendor", "0003:046D:C52B");
+        let node = fixture.dev.join("hidraw7");
+        fs::write(&node, "keep").unwrap();
+
+        assert!(matches!(
+            resolve(&node, &fixture.dev, &fixture.sysfs),
+            Err(Error::NotReceiver(..))
+        ));
+    }
+
+    #[test]
+    fn missing_path_is_not_found() {
+        let fixture = Fixture::new("missing", "0003:089D:062F");
+        assert!(matches!(
+            fixture.open(&fixture.dev.join("hidraw7")),
+            Err(Error::NotFound)
+        ));
+    }
+
+    #[test]
+    fn device_number_check_matches_only_the_listed_node() {
+        // /dev/null is character device 1:3 on every Linux system.
+        let metadata = fs::metadata("/dev/null").unwrap();
+        let node = |major, minor| Node {
+            path: PathBuf::from("/dev/null"),
+            major,
+            minor,
+        };
+        assert!(is_node(&metadata, &node(1, 3)));
+        assert!(!is_node(&metadata, &node(1, 5)));
+        assert!(!is_node(&fs::metadata("/").unwrap(), &node(1, 3)));
+    }
+
+    #[test]
+    fn sysfs_device_numbers_parse() {
+        assert_eq!(parse_dev_number("243:0\n"), Some((243, 0)));
+        assert_eq!(parse_dev_number("nope"), None);
+        assert!(is_hidraw_name("hidraw12"));
+        assert!(!is_hidraw_name("hidraw"));
+        assert!(!is_hidraw_name("hidraw1x"));
+        assert!(!is_hidraw_name("null"));
     }
 
     #[test]

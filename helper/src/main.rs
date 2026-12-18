@@ -162,6 +162,9 @@ fn format_error(error: Error) -> (u8, String) {
                 path.display()
             ),
         ),
+        Error::NotReceiver(path, reason) => {
+            (2, format!("refusing to use {}: {reason}", path.display()))
+        }
         Error::Timeout => (2, "timed out waiting for a battery report".to_owned()),
         Error::Io(error) => (3, error.to_string()),
         Error::Protocol(error) => (4, format!("invalid receiver report: {error:?}")),
