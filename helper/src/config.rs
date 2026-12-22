@@ -184,8 +184,8 @@ fn parse_button(text: &str) -> Result<usize, Error> {
 }
 
 fn parse_color(text: &str) -> Result<Rgb, Error> {
-    let hex = text.trim_start_matches('#');
-    let value = (hex.len() == 6)
+    let hex = text.strip_prefix('#').unwrap_or(text);
+    let value = (hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
         .then(|| u32::from_str_radix(hex, 16).ok())
         .flatten()
         .ok_or_else(|| Error::Usage(format!("colour must look like #ff8800, not {text}")))?;
