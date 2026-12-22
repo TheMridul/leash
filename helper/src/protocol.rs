@@ -1,4 +1,4 @@
-use crate::domain::{BatteryStatus, Observation};
+use crate::domain::{BatteryStatus, Observation, dpi_selection};
 
 pub const WIRE_LEN: usize = 33;
 
@@ -51,11 +51,11 @@ fn decode_payload(payload: &[u8]) -> Result<Observation, DecodeError> {
             }))
         }
         Some([0xd2, stages]) => {
-            let (active_index, count) = (stages >> 4, stages & 0x0f);
-            if !(1..=6).contains(&count) || active_index >= count {
-                return Err(DecodeError::UnknownReport);
-            }
-            Ok(Observation::Dpi { active_index, count })
+            let (active_index, count) = dpi_selection(*stages).ok_or(DecodeError::UnknownReport)?;
+            Ok(Observation::Dpi {
+                active_index,
+                count,
+            })
         }
         _ => Err(DecodeError::UnknownReport),
     }
@@ -76,9 +76,9 @@ mod tests {
 
     // Reply captured from the receiver on 2026-12-17 with the mouse at 60%.
     const CAPTURED_STATUS: [u8; 32] = [
-        0x30, 0x00, 0x01, 0x0b, 0x4d, 0x31, 0x35, 0x32, 0x01, 0x23, 0x11, 0xaa, 0x00, 0x3c,
-        0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x01,
+        0x30, 0x00, 0x01, 0x0b, 0x4d, 0x31, 0x35, 0x32, 0x01, 0x23, 0x11, 0xaa, 0x00, 0x3c, 0x01,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x01,
     ];
 
     #[test]
@@ -97,7 +97,10 @@ mod tests {
         let mut report = [0; 32];
         report[0] = 0x30;
         report[1] = 0x02;
-        assert_eq!(decode_wire_report(&report), Err(DecodeError::DeviceError(2)));
+        assert_eq!(
+            decode_wire_report(&report),
+            Err(DecodeError::DeviceError(2))
+        );
     }
 
     #[test]
@@ -148,7 +151,10 @@ mod tests {
         report[2] = 0x40;
         assert_eq!(
             decode_wire_report(&report),
-            Ok(Observation::Dpi { active_index: 2, count: 5 })
+            Ok(Observation::Dpi {
+                active_index: 2,
+                count: 5
+            })
         );
     }
 
@@ -166,5 +172,56 @@ mod tests {
                 power_code: 0,
             }))
         );
+    }
+
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn only_unnumbered_32_byte_payloads_are_accepted(
+            payload in any::<[u8; 32]>(),
+            id in 1u8..=255,
+            bytes in prop::collection::vec(any::<u8>(), 0..100),
+        ) {
+            let mut numbered = [0; 33];
+            numbered[1..].copy_from_slice(&payload);
+            prop_assert_eq!(decode_wire_report(&numbered), decode_wire_report(&payload));
+            numbered[0] = id;
+            prop_assert_eq!(decode_wire_report(&numbered), Err(DecodeError::UnknownReport));
+            if !matches!(bytes.len(), 32 | 33) {
+                prop_assert_eq!(decode_wire_report(&bytes), Err(DecodeError::WrongLength(bytes.len())));
+            }
+        }
+
+        #[test]
+        fn status_and_connection_agree_on_battery_and_power(
+            mut payload in any::<[u8; 32]>(),
+            percentage: u8,
+            power_code: u8,
+        ) {
+            let expected = if percentage <= 100 {
+                Ok(Observation::Battery(BatteryStatus { percentage, power_code }))
+            } else {
+                Err(DecodeError::InvalidPercentage(percentage))
+            };
+            payload[..2].copy_from_slice(&[0x30, 0]);
+            payload[12..15].copy_from_slice(&[power_code, percentage, 1]);
+            prop_assert_eq!(&decode_wire_report(&payload), &expected);
+            payload[..4].copy_from_slice(&[0xd1, 1, percentage, power_code]);
+            prop_assert_eq!(decode_wire_report(&payload), expected);
+        }
+
+        #[test]
+        fn dpi_events_only_select_enabled_stages(mut payload in any::<[u8; 32]>()) {
+            payload[0] = 0xd2;
+            let active_index = payload[1] / 16;
+            let count = payload[1] % 16;
+            let expected = if active_index < count && count <= 6 {
+                Ok(Observation::Dpi { active_index, count })
+            } else {
+                Err(DecodeError::UnknownReport)
+            };
+            prop_assert_eq!(decode_wire_report(&payload), expected);
+        }
     }
 }

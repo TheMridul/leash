@@ -85,6 +85,23 @@ omarchy plugin remove io.github.themridul.leash
 
 Settings you saved stay on the mouse.
 
+## Tests
+
+Run these from the project root on Linux. The Rust tests use captured reports,
+temporary sysfs directories and local sockets. You can leave the mouse unplugged.
+
+```sh
+cargo fmt --manifest-path helper/Cargo.toml --check
+cargo clippy --manifest-path helper/Cargo.toml --locked --all-targets -- -D warnings
+cargo test --manifest-path helper/Cargo.toml --locked
+shellcheck install.sh uninstall.sh helper/contrib/leash-watch tests/install.sh
+sh tests/install.sh
+```
+
+The shell test uses a stand-in for Cargo and runs both scripts with `DESTDIR`
+set to a temporary directory. With `DESTDIR` set, the scripts put all paths
+under that directory and skip sudo and udev reloads.
+
 ## Not affiliated
 
 Leash is an independent project and isn't made or endorsed by daWg. Use it at

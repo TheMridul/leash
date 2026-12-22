@@ -61,7 +61,9 @@ fn run() -> Result<(), (u8, String)> {
                         .ok_or_else(|| (64, "--device requires a path".to_owned()))?,
                 );
             }
-            other if other.starts_with("--") => return Err((64, format!("unknown option: {other}"))),
+            other if other.starts_with("--") => {
+                return Err((64, format!("unknown option: {other}")));
+            }
             other => positional.push(other.to_owned()),
         }
     }
@@ -74,18 +76,19 @@ fn run() -> Result<(), (u8, String)> {
         Command::Listen => device::listen(&path, Duration::from_secs(15)),
         Command::Watch => return watch(&path, json),
         Command::Get => {
-            return match config::get(&path) {
-                Ok(settings) if json => Ok(println!("{}", config::to_json(&settings))),
-                Ok(settings) => Ok(print!("{}", config::to_text(&settings))),
-                Err(config::Error::Asleep) if json => Ok(println!("{{\"awake\":false}}")),
-                Err(error) => Err(format_config_error(error)),
-            };
+            match config::get(&path) {
+                Ok(settings) if json => println!("{}", config::to_json(&settings)),
+                Ok(settings) => print!("{}", config::to_text(&settings)),
+                Err(config::Error::Asleep) if json => println!("{{\"awake\":false}}"),
+                Err(error) => return Err(format_config_error(error)),
+            }
+            return Ok(());
         }
         Command::Set => return config::set(&path, &positional).map_err(format_config_error),
     }
     .map_err(format_error)?;
 
-    print_observation(observation, json);
+    println!("{}", observation_line(observation, json));
     Ok(())
 }
 
@@ -114,29 +117,44 @@ capture of the official app, then reads the setting back to check it."
 
 fn watch(path: &std::path::Path, json: bool) -> Result<(), (u8, String)> {
     device::watch(path, |observation| {
-        print_observation(observation, json);
+        println!("{}", observation_line(observation, json));
         let _ = std::io::stdout().flush();
     })
     .map_err(format_error)
 }
 
-fn print_observation(observation: Observation, json: bool) {
+fn observation_line(observation: Observation, json: bool) -> String {
     match (observation, json) {
-        (Observation::Battery(status), true) => println!(
+        (Observation::Battery(status), true) => format!(
             "{{\"available\":true,\"percentage\":{},\"power_code\":{}}}",
             status.percentage, status.power_code
         ),
-        (Observation::Battery(status), false) => println!(
+        (Observation::Battery(status), false) => format!(
             "Battery: {}% (power state code {})",
             status.percentage, status.power_code
         ),
-        (Observation::Unavailable, true) => println!("{{\"available\":false}}"),
-        (Observation::Unavailable, false) => println!("Battery unavailable"),
-        (Observation::Dpi { active_index, count }, true) => {
-            println!("{{\"dpi\":{{\"active\":{},\"count\":{count}}}}}", active_index + 1)
+        (Observation::Unavailable, true) => r#"{"available":false}"#.to_owned(),
+        (Observation::Unavailable, false) => "Battery unavailable".to_owned(),
+        (
+            Observation::Dpi {
+                active_index,
+                count,
+            },
+            true,
+        ) => {
+            format!(
+                "{{\"dpi\":{{\"active\":{},\"count\":{count}}}}}",
+                active_index + 1
+            )
         }
-        (Observation::Dpi { active_index, count }, false) => {
-            println!("DPI stage {} of {count}", active_index + 1)
+        (
+            Observation::Dpi {
+                active_index,
+                count,
+            },
+            false,
+        ) => {
+            format!("DPI stage {} of {count}", active_index + 1)
         }
     }
 }
@@ -146,7 +164,10 @@ fn format_config_error(error: config::Error) -> (u8, String) {
         config::Error::Device(error) => format_error(error),
         config::Error::Protocol(error) => (4, format!("mouse rejected the command: {error:?}")),
         config::Error::Usage(message) => (64, message),
-        config::Error::Asleep => (5, "mouse is asleep or off; move it and try again".to_owned()),
+        config::Error::Asleep => (
+            5,
+            "mouse is asleep or off; move it and try again".to_owned(),
+        ),
         config::Error::Unverified(what) => (6, format!("{what} did not read back as written")),
     }
 }
@@ -168,5 +189,74 @@ fn format_error(error: Error) -> (u8, String) {
         Error::Timeout => (2, "timed out waiting for a battery report".to_owned()),
         Error::Io(error) => (3, error.to_string()),
         Error::Protocol(error) => (4, format!("invalid receiver report: {error:?}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::BatteryStatus;
+    use serde_json::json;
+
+    #[test]
+    fn observation_lines_preserve_zero_charge_and_use_one_based_stages() {
+        for (value, text, json) in [
+            (
+                Observation::Battery(BatteryStatus {
+                    percentage: 0,
+                    power_code: 2,
+                }),
+                "Battery: 0% (power state code 2)",
+                json!({"available": true, "percentage": 0, "power_code": 2}),
+            ),
+            (
+                Observation::Unavailable,
+                "Battery unavailable",
+                json!({"available":false}),
+            ),
+            (
+                Observation::Dpi {
+                    active_index: 5,
+                    count: 6,
+                },
+                "DPI stage 6 of 6",
+                json!({"dpi":{"active":6,"count":6}}),
+            ),
+        ] {
+            assert_eq!(observation_line(value, false), text);
+            let line = observation_line(value, true);
+            assert!(!line.contains('\n'));
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&line).unwrap(),
+                json
+            );
+        }
+    }
+
+    #[test]
+    fn errors_keep_distinct_exit_codes_for_scripts() {
+        use config::Error as Config;
+        for (error, code) in [
+            (Config::Device(Error::NotFound), 2),
+            (Config::Device(Error::Timeout), 2),
+            (Config::Device(Error::Ambiguous(vec![])), 2),
+            (Config::Device(Error::PermissionDenied("mouse".into())), 3),
+            (
+                Config::Device(Error::Io(std::io::Error::other("disconnected"))),
+                3,
+            ),
+            (
+                Config::Device(Error::Protocol(protocol::DecodeError::UnknownReport)),
+                4,
+            ),
+            (Config::Protocol(settings::Error::Malformed("bad data")), 4),
+            (Config::Asleep, 5),
+            (Config::Unverified("DPI"), 6),
+            (Config::Usage("missing".into()), 64),
+        ] {
+            let (actual, message) = format_config_error(error);
+            assert_eq!(actual, code, "{message}");
+            assert!(!message.is_empty());
+        }
     }
 }

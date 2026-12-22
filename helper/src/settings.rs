@@ -5,6 +5,8 @@
 //! for this model (lighting, lift-off, power, factory reset) are deliberately
 //! not representable here.
 
+use crate::domain::{STAGES, dpi_selection};
+
 pub const REPORT_LEN: usize = 32;
 const DATA_LEN: usize = 27;
 
@@ -19,13 +21,15 @@ const CMD_WRITE_COLORS: u8 = 0x04;
 const CMD_WRITE_MACRO: u8 = 0x08;
 const CMD_WRITE_BUTTONS: u8 = 0x09;
 
-pub const STAGES: usize = 6;
 pub const BUTTONS: usize = 6;
 pub const DPI_MIN: u32 = 50;
 pub const DPI_MAX: u32 = 12000;
 
 /// A frame as it goes on the wire, without the hidraw report-ID byte.
 pub type Frame = [u8; REPORT_LEN];
+
+/// The fixed data area of a complete reply, including padding.
+pub type Payload = [u8; DATA_LEN];
 
 #[derive(Debug, Eq, PartialEq)]
 pub enum Error {
@@ -57,14 +61,19 @@ pub fn read_frame(cmd: u8) -> Frame {
 }
 
 /// Checks a reply to `cmd` and returns its data bytes.
-pub fn reply_data(cmd: u8, reply: &[u8]) -> Result<&[u8], Error> {
+pub fn reply_data(cmd: u8, reply: &[u8]) -> Result<Payload, Error> {
     if reply.len() != REPORT_LEN || reply[0] != cmd {
         return Err(Error::Malformed("reply does not match the command"));
     }
     if reply[1] != 0 {
-        return Err(Error::Reply { cmd, status: reply[1] });
+        return Err(Error::Reply {
+            cmd,
+            status: reply[1],
+        });
     }
-    Ok(&reply[4..REPORT_LEN - 1])
+    let mut data = [0; DATA_LEN];
+    data.copy_from_slice(&reply[4..REPORT_LEN - 1]);
+    Ok(data)
 }
 
 // ---- polling rate -------------------------------------------------------
@@ -76,11 +85,15 @@ pub fn rate_frame(hz: u32) -> Result<Frame, Error> {
         .iter()
         .find(|(rate, _)| *rate == hz)
         .map(|(_, code)| *code)
-        .ok_or_else(|| Error::Invalid(format!("polling rate must be 125, 250, 500 or 1000, not {hz}")))?;
+        .ok_or_else(|| {
+            Error::Invalid(format!(
+                "polling rate must be 125, 250, 500 or 1000, not {hz}"
+            ))
+        })?;
     Ok(write_frame(CMD_WRITE_RATE, 1, 1, &[code]))
 }
 
-pub fn decode_rate(data: &[u8]) -> Result<u32, Error> {
+pub fn decode_rate(data: &Payload) -> Result<u32, Error> {
     RATES
         .iter()
         .find(|(_, code)| *code == data[0])
@@ -130,7 +143,10 @@ pub fn snap_dpi(dpi: u32) -> u32 {
 impl Dpi {
     pub fn validate(&self) -> Result<(), Error> {
         if !(1..=STAGES as u8).contains(&self.count) {
-            return Err(Error::Invalid(format!("stage count must be 1-6, not {}", self.count)));
+            return Err(Error::Invalid(format!(
+                "stage count must be 1-6, not {}",
+                self.count
+            )));
         }
         if self.active >= self.count {
             return Err(Error::Invalid(format!(
@@ -141,7 +157,9 @@ impl Dpi {
         }
         for dpi in self.stages {
             if !(DPI_MIN..=DPI_MAX).contains(&dpi) {
-                return Err(Error::Invalid(format!("DPI must be {DPI_MIN}-{DPI_MAX}, not {dpi}")));
+                return Err(Error::Invalid(format!(
+                    "DPI must be {DPI_MIN}-{DPI_MAX}, not {dpi}"
+                )));
             }
         }
         Ok(())
@@ -160,13 +178,19 @@ pub fn dpi_frame(dpi: &Dpi) -> Result<Frame, Error> {
     Ok(write_frame(CMD_WRITE_DPI, 1, 0x26, &data))
 }
 
-pub fn decode_dpi(data: &[u8]) -> Dpi {
+pub fn decode_dpi(data: &Payload) -> Result<Dpi, Error> {
+    let (active, count) =
+        dpi_selection(data[0]).ok_or(Error::Malformed("invalid DPI stage selection"))?;
     let mut stages = [0u32; STAGES];
     for (index, stage) in stages.iter_mut().enumerate() {
         let at = 1 + 4 * index;
         *stage = register_to_dpi(u16::from_le_bytes([data[at], data[at + 1]]));
     }
-    Dpi { active: data[0] >> 4, count: data[0] & 0x0f, stages }
+    Ok(Dpi {
+        active,
+        count,
+        stages,
+    })
 }
 
 // ---- DPI stage colours ---------------------------------------------------
@@ -181,7 +205,7 @@ pub fn colors_frame(colors: &[Rgb; STAGES]) -> Frame {
     write_frame(CMD_WRITE_COLORS, 1, 0x12, &data)
 }
 
-pub fn decode_colors(data: &[u8]) -> [Rgb; STAGES] {
+pub fn decode_colors(data: &Payload) -> [Rgb; STAGES] {
     let mut colors = [[0u8; 3]; STAGES];
     for (index, rgb) in colors.iter_mut().enumerate() {
         rgb.copy_from_slice(&data[3 * index..3 * index + 3]);
@@ -228,7 +252,12 @@ const MEDIA_ACTIONS: [(&str, u16); 14] = [
     ("mail", 0x18a),
 ];
 
-const MODIFIERS: [(&str, u8); 4] = [("ctrl", 0x01), ("shift", 0x02), ("alt", 0x04), ("super", 0x08)];
+const MODIFIERS: [(&str, u8); 4] = [
+    ("ctrl", 0x01),
+    ("shift", 0x02),
+    ("alt", 0x04),
+    ("super", 0x08),
+];
 
 /// Standard HID keyboard usages for the keys a button can send.
 fn key_usage(name: &str) -> Option<u8> {
@@ -238,7 +267,11 @@ fn key_usage(name: &str) -> Option<u8> {
         return Some(0x04 + (bytes[0] - b'a'));
     }
     if bytes.len() == 1 && bytes[0].is_ascii_digit() {
-        return Some(if bytes[0] == b'0' { 0x27 } else { 0x1e + (bytes[0] - b'1') });
+        return Some(if bytes[0] == b'0' {
+            0x27
+        } else {
+            0x1e + (bytes[0] - b'1')
+        });
     }
     if let Some(number) = name.strip_prefix('f').and_then(|n| n.parse::<u8>().ok()) {
         return match number {
@@ -299,7 +332,10 @@ fn key_name(usage: u8) -> Option<String> {
                 (0x51, "down"),
                 (0x52, "up"),
             ];
-            return fixed.iter().find(|(u, _)| *u == usage).map(|(_, n)| (*n).to_owned());
+            return fixed
+                .iter()
+                .find(|(u, _)| *u == usage)
+                .map(|(_, n)| (*n).to_owned());
         }
     };
     Some(name)
@@ -321,10 +357,16 @@ pub fn parse_action(action: &str) -> Result<Slot, Error> {
         let mut mask = 0u8;
         let mut key = None;
         for part in chord.split('+') {
-            if let Some((_, bit)) = MODIFIERS.iter().find(|(name, _)| part.eq_ignore_ascii_case(name)) {
+            if let Some((_, bit)) = MODIFIERS
+                .iter()
+                .find(|(name, _)| part.eq_ignore_ascii_case(name))
+            {
                 mask |= bit;
             } else if key.is_none() {
-                key = Some(key_usage(part).ok_or_else(|| Error::Invalid(format!("unknown key: {part}")))?);
+                key = Some(
+                    key_usage(part)
+                        .ok_or_else(|| Error::Invalid(format!("unknown key: {part}")))?,
+                );
             } else {
                 return Err(Error::Invalid(format!("more than one key in {chord}")));
             }
@@ -369,7 +411,7 @@ pub fn describe_slot(slot: Slot) -> String {
     format!("raw:{:02x}{:02x}{:02x}", slot[0], slot[1], slot[2])
 }
 
-pub fn decode_buttons(data: &[u8]) -> [Slot; BUTTONS] {
+pub fn decode_buttons(data: &Payload) -> [Slot; BUTTONS] {
     let mut slots = [[0u8; 3]; BUTTONS];
     for (index, slot) in slots.iter_mut().enumerate() {
         slot.copy_from_slice(&data[3 * index..3 * index + 3]);
@@ -419,7 +461,14 @@ pub fn macro_frames(button: u8, steps: &[(MacroEvent, u16)]) -> Result<Vec<Frame
     Ok(chunks
         .iter()
         .enumerate()
-        .map(|(seq, chunk)| write_frame(CMD_WRITE_MACRO, ((seq as u8) << 4) | total as u8, chunk.len() as u8, chunk))
+        .map(|(seq, chunk)| {
+            write_frame(
+                CMD_WRITE_MACRO,
+                ((seq as u8) << 4) | total as u8,
+                chunk.len() as u8,
+                chunk,
+            )
+        })
         .collect())
 }
 
@@ -448,26 +497,60 @@ mod tests {
 
     #[test]
     fn rate_frames_match_the_official_app() {
-        assert_eq!(rate_frame(500).unwrap(), hex("0200010102000000000000000000000000000000000000000000000000000002"));
-        assert_eq!(rate_frame(1000).unwrap(), hex("0200010101000000000000000000000000000000000000000000000000000001"));
+        assert_eq!(
+            rate_frame(500).unwrap(),
+            hex("0200010102000000000000000000000000000000000000000000000000000002")
+        );
+        assert_eq!(
+            rate_frame(1000).unwrap(),
+            hex("0200010101000000000000000000000000000000000000000000000000000001")
+        );
         assert!(rate_frame(8000).is_err());
     }
 
     #[test]
     fn dpi_frames_match_the_official_app() {
-        let stock = Dpi { active: 1, count: 5, stages: [800, 1600, 3200, 6400, 12000, 12000] };
-        assert_eq!(dpi_frame(&stock).unwrap(), hex("03000126001510001000200020004000400080008000dc00dc00dc00dc000065"));
-        let edited = Dpi { active: 0, count: 5, stages: [900, 1600, 3200, 6400, 12000, 12000] };
-        assert_eq!(dpi_frame(&edited).unwrap(), hex("03000126000512001200200020004000400080008000dc00dc00dc00dc000059"));
-        let four = Dpi { active: 0, count: 4, ..edited };
-        assert_eq!(dpi_frame(&four).unwrap(), hex("03000126000412001200200020004000400080008000dc00dc00dc00dc000058"));
+        let stock = Dpi {
+            active: 1,
+            count: 5,
+            stages: [800, 1600, 3200, 6400, 12000, 12000],
+        };
+        assert_eq!(
+            dpi_frame(&stock).unwrap(),
+            hex("03000126001510001000200020004000400080008000dc00dc00dc00dc000065")
+        );
+        let edited = Dpi {
+            active: 0,
+            count: 5,
+            stages: [900, 1600, 3200, 6400, 12000, 12000],
+        };
+        assert_eq!(
+            dpi_frame(&edited).unwrap(),
+            hex("03000126000512001200200020004000400080008000dc00dc00dc00dc000059")
+        );
+        let four = Dpi {
+            active: 0,
+            count: 4,
+            ..edited
+        };
+        assert_eq!(
+            dpi_frame(&four).unwrap(),
+            hex("03000126000412001200200020004000400080008000dc00dc00dc00dc000058")
+        );
     }
 
     #[test]
     fn dpi_reply_decodes() {
         let reply = hex("130001192510001000200020004000400080008000dc00dc00dc00dc00000075");
-        let dpi = decode_dpi(reply_data(CMD_READ_DPI, &reply).unwrap());
-        assert_eq!(dpi, Dpi { active: 2, count: 5, stages: [800, 1600, 3200, 6400, 12000, 12000] });
+        let dpi = decode_dpi(&reply_data(CMD_READ_DPI, &reply).unwrap()).unwrap();
+        assert_eq!(
+            dpi,
+            Dpi {
+                active: 2,
+                count: 5,
+                stages: [800, 1600, 3200, 6400, 12000, 12000]
+            }
+        );
     }
 
     #[test]
@@ -476,60 +559,128 @@ mod tests {
         assert_eq!(snap_dpi(10_150), 10_100);
         assert_eq!(snap_dpi(12_000), 12_000);
         assert_eq!(snap_dpi(20), 50);
-        assert!(dpi_frame(&Dpi { active: 5, count: 5, stages: [800; 6] }).is_err());
-        assert!(dpi_frame(&Dpi { active: 0, count: 5, stages: [13_000; 6] }).is_err());
+        assert!(
+            dpi_frame(&Dpi {
+                active: 5,
+                count: 5,
+                stages: [800; 6]
+            })
+            .is_err()
+        );
+        assert!(
+            dpi_frame(&Dpi {
+                active: 0,
+                count: 5,
+                stages: [13_000; 6]
+            })
+            .is_err()
+        );
     }
 
     #[test]
     fn color_frames_match_the_official_app() {
-        let stock = [[0xff, 0, 0], [0, 0xff, 0], [0, 0, 0xff], [0xff, 0, 0xff], [0xff, 0xff, 0], [0xff, 0xff, 0]];
-        assert_eq!(colors_frame(&stock), hex("04000112ff000000ff000000ffff00ffffff00ffff00000000000000000000f7"));
+        let stock = [
+            [0xff, 0, 0],
+            [0, 0xff, 0],
+            [0, 0, 0xff],
+            [0xff, 0, 0xff],
+            [0xff, 0xff, 0],
+            [0xff, 0xff, 0],
+        ];
+        assert_eq!(
+            colors_frame(&stock),
+            hex("04000112ff000000ff000000ffff00ffffff00ffff00000000000000000000f7")
+        );
         let reply = hex("14000112ff000004ff000000ffff00ffffff0000ffff000000000000000000fb");
-        let colors = decode_colors(reply_data(CMD_READ_COLORS, &reply).unwrap());
+        let colors = decode_colors(&reply_data(CMD_READ_COLORS, &reply).unwrap());
         assert_eq!(colors[1], [0x04, 0xff, 0x00]);
         assert_eq!(colors[5], [0x00, 0xff, 0xff]);
     }
 
     #[test]
     fn button_frames_match_the_official_app() {
-        assert_eq!(buttons_frame(&DEFAULT_BUTTONS), hex("0900010f20010020020020040020080020100050010000000000000000000010"));
+        assert_eq!(
+            buttons_frame(&DEFAULT_BUTTONS),
+            hex("0900010f20010020020020040020080020100050010000000000000000000010")
+        );
         let mut slots = DEFAULT_BUTTONS;
         slots[4] = parse_action("key:a").unwrap();
-        assert_eq!(buttons_frame(&slots), hex("0900010f20010020020020040020080080000450010000000000000000000064"));
+        assert_eq!(
+            buttons_frame(&slots),
+            hex("0900010f20010020020020040020080080000450010000000000000000000064")
+        );
         slots[4] = parse_action("volume-up").unwrap();
-        assert_eq!(buttons_frame(&slots), hex("0900010f20010020020020040020080090e90050010000000000000000000059"));
+        assert_eq!(
+            buttons_frame(&slots),
+            hex("0900010f20010020020020040020080090e90050010000000000000000000059")
+        );
         slots[3] = parse_action("key:ctrl+v").unwrap();
         slots[4] = parse_action("key:ctrl+c").unwrap();
-        assert_eq!(buttons_frame(&slots), hex("0900010f200100200200200400800119800106500100000000000000000000d9"));
+        assert_eq!(
+            buttons_frame(&slots),
+            hex("0900010f200100200200200400800119800106500100000000000000000000d9")
+        );
     }
 
     #[test]
     fn button_reply_decodes_and_names_slots() {
         let reply = hex("11000112200100200200200400800119800106500100000000000000000000d9");
-        let slots = decode_buttons(reply_data(CMD_READ_BUTTONS, &reply).unwrap());
+        let slots = decode_buttons(&reply_data(CMD_READ_BUTTONS, &reply).unwrap());
         let names: Vec<String> = slots.iter().map(|slot| describe_slot(*slot)).collect();
-        assert_eq!(names, ["left", "right", "middle", "key:ctrl+v", "key:ctrl+c", "dpi-loop"]);
+        assert_eq!(
+            names,
+            [
+                "left",
+                "right",
+                "middle",
+                "key:ctrl+v",
+                "key:ctrl+c",
+                "dpi-loop"
+            ]
+        );
         assert_eq!(describe_slot([0x60, 0x00, 0x00]), "raw:600000");
         assert_eq!(describe_slot([0xa0, 0x24, 0x01]), "macro");
     }
 
     #[test]
     fn unconfirmed_actions_are_rejected() {
-        for action in ["dpi-up", "dpi-down", "disable", "key:", "key:ctrl", "key:hyper+a", "lighting"] {
+        for action in [
+            "dpi-up",
+            "dpi-down",
+            "disable",
+            "key:",
+            "key:ctrl",
+            "key:hyper+a",
+            "lighting",
+        ] {
             assert!(parse_action(action).is_err(), "{action}");
         }
     }
 
     #[test]
     fn macro_frames_match_the_official_app() {
-        let frames = macro_frames(4, &[(MacroEvent::KeyDown(0x04), 48), (MacroEvent::KeyUp(0x04), 0)]).unwrap();
-        assert_eq!(frames, vec![hex("080001090430300004b00100040000000000000000000000000000000000001d")]);
+        let frames = macro_frames(
+            4,
+            &[
+                (MacroEvent::KeyDown(0x04), 48),
+                (MacroEvent::KeyUp(0x04), 0),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            frames,
+            vec![hex(
+                "080001090430300004b00100040000000000000000000000000000000000001d"
+            )]
+        );
         assert_eq!(macro_slot(4), [0xa0, 0x24, 0x01]);
     }
 
     #[test]
     fn long_macros_split_into_numbered_packets() {
-        let steps: Vec<(MacroEvent, u16)> = (0..8).map(|i| (MacroEvent::KeyDown(0x04 + i), 10)).collect();
+        let steps: Vec<(MacroEvent, u16)> = (0..8)
+            .map(|i| (MacroEvent::KeyDown(0x04 + i), 10))
+            .collect();
         let frames = macro_frames(0, &steps).unwrap();
         assert_eq!(frames.len(), 2);
         assert_eq!((frames[0][2], frames[0][3]), (0x02, 27));
@@ -539,6 +690,149 @@ mod tests {
     #[test]
     fn failed_reply_is_an_error() {
         let asleep = hex("3002000000000000000000000000000000000000000000000000000000000000");
-        assert_eq!(reply_data(CMD_STATUS, &asleep), Err(Error::Reply { cmd: 0x30, status: 2 }));
+        assert_eq!(
+            reply_data(CMD_STATUS, &asleep),
+            Err(Error::Reply {
+                cmd: 0x30,
+                status: 2
+            })
+        );
+    }
+
+    use proptest::prelude::*;
+
+    #[test]
+    fn queries_are_zero_padded_and_reply_commands_must_match() {
+        for cmd in [
+            CMD_STATUS,
+            CMD_READ_BUTTONS,
+            CMD_READ_RATE,
+            CMD_READ_DPI,
+            CMD_READ_COLORS,
+        ] {
+            let query = read_frame(cmd);
+            assert_eq!(query[0], cmd);
+            assert_eq!(&query[1..], &[0; 31]);
+            assert!(matches!(
+                reply_data(cmd + 1, &query),
+                Err(Error::Malformed(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn all_named_actions_and_supported_keys_round_trip() {
+        for action in MOUSE_ACTIONS
+            .iter()
+            .map(|a| a.0)
+            .chain(MEDIA_ACTIONS.iter().map(|a| a.0))
+            .chain(["dpi-loop"])
+        {
+            assert_eq!(describe_slot(parse_action(action).unwrap()), action);
+        }
+        for usage in 0..=255 {
+            if let Some(name) = key_name(usage) {
+                assert_eq!(parse_macro_key(&name), Ok(usage));
+                let slot = [0x80, 0x0f, usage];
+                assert_eq!(parse_action(&describe_slot(slot)), Ok(slot));
+            }
+        }
+        for bad in ["key:a+b", "key:f0", "key:f25", "key:ctrl+", "key:ctrl++a"] {
+            assert!(parse_action(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn macros_must_fit_the_four_bit_packet_count() {
+        let step = (MacroEvent::KeyDown(4), 1);
+        assert!(macro_frames(6, &[step]).is_err());
+        assert!(macro_frames(0, &[]).is_err());
+        // One button byte and 101 four-byte events fill exactly 15 packets.
+        let frames = macro_frames(5, &[step; 101]).unwrap();
+        assert_eq!(frames.len(), 15);
+        assert_eq!(frames[14][2..4], [0xef, 27]);
+        assert!(macro_frames(5, &[step; 102]).is_err());
+    }
+
+    proptest! {
+        #[test]
+        fn replies_require_a_complete_matching_success_frame(
+            cmd: u8, status: u8, mut reply in any::<Frame>(),
+            bytes in prop::collection::vec(any::<u8>(), 0..70),
+        ) {
+            if bytes.len() != REPORT_LEN {
+                prop_assert!(reply_data(cmd, &bytes).is_err());
+            }
+            reply[0] = cmd;
+            reply[1] = status;
+            if status != 0 {
+                prop_assert_eq!(reply_data(cmd, &reply), Err(Error::Reply { cmd, status }));
+            }
+            reply[1] = 0;
+            prop_assert_eq!(reply_data(cmd, &reply).unwrap(), &reply[4..31]);
+            prop_assert!(reply_data(!cmd, &reply).is_err());
+        }
+
+        #[test]
+        fn rate_codes_are_exact(data in any::<Payload>()) {
+            match data[0] {
+                1 | 2 | 4 | 8 => {
+                    let hz = decode_rate(&data).unwrap();
+                    prop_assert_eq!(hz, 1000 / u32::from(data[0]));
+                    prop_assert_eq!(rate_frame(hz).unwrap()[4], data[0]);
+                }
+                _ => prop_assert!(decode_rate(&data).is_err()),
+            }
+        }
+
+        #[test]
+        fn arbitrary_dpi_replies_require_an_enabled_stage(data in any::<Payload>()) {
+            let count = data[0] % 16;
+            let index = data[0] / 16;
+            let decoded = decode_dpi(&data);
+            prop_assert_eq!(decoded.is_ok(), index < count && count <= 6);
+            if let Ok(dpi) = decoded {
+                prop_assert_eq!((dpi.active, dpi.count), (index, count));
+                for (i, value) in dpi.stages.iter().enumerate() {
+                    let register = u16::from_le_bytes([data[1 + 4*i], data[2 + 4*i]]);
+                    prop_assert_eq!(*value, register_to_dpi(register));
+                }
+            }
+        }
+
+        #[test]
+        fn dpi_writes_round_trip_in_read_layout(
+            count in 1u8..=6, index: u8,
+            requested in prop::array::uniform6(0u32..=15_000),
+        ) {
+            let dpi = Dpi { active: index % count, count, stages: requested.map(snap_dpi) };
+            let frame = dpi_frame(&dpi).unwrap();
+            // A read reply omits the reserved byte at the start of a write.
+            let mut data = [0; DATA_LEN];
+            data[..25].copy_from_slice(&frame[5..30]);
+            prop_assert_eq!(decode_dpi(&data), Ok(dpi));
+            for pair in frame[6..30].as_chunks::<4>().0 {
+                prop_assert_eq!(&pair[..2], &pair[2..]);
+            }
+        }
+
+        #[test]
+        fn arbitrary_tables_preserve_every_slot_and_ignore_padding(data in any::<Payload>()) {
+            let slots = decode_buttons(&data);
+            let colors = decode_colors(&data);
+            for frame in [buttons_frame(&slots), colors_frame(&colors)] {
+                prop_assert_eq!(&frame[4..22], &data[..18]);
+                prop_assert_eq!(&frame[22..31], &[0; 9]);
+                prop_assert_eq!(frame[31], data[..18].iter().copied().map(u16::from).sum::<u16>() as u8);
+            }
+            for slot in slots {
+                let name = describe_slot(slot);
+                if name.starts_with("raw:") {
+                    prop_assert_eq!(name, format!("raw:{:02x}{:02x}{:02x}", slot[0], slot[1], slot[2]));
+                } else if name != "macro" {
+                    prop_assert_eq!(parse_action(&name), Ok(slot));
+                }
+            }
+        }
     }
 }

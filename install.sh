@@ -2,7 +2,11 @@
 # Builds the leash helper, installs it to ~/.local/bin, and installs a udev
 # rule so your user can talk to the mouse. Asks for sudo only for the rule.
 set -euo pipefail
-cd "$(dirname "$0")"
+# DESTDIR stages both the user files and rule without touching live udev.
+root=${DESTDIR:-}
+if [[ -n $root && $root != /* ]]; then root=$PWD/$root; fi
+bin=$root$HOME/.local/bin
+cd -- "$(dirname "$0")"
 
 if ! command -v cargo >/dev/null; then
   echo "leash needs Rust to build its helper. Install it with: sudo pacman -S rust" >&2
@@ -10,14 +14,20 @@ if ! command -v cargo >/dev/null; then
 fi
 
 echo "Building the helper..."
-cargo build --release --locked --manifest-path helper/Cargo.toml
+target=${CARGO_TARGET_DIR:-helper/target}
+CARGO_TARGET_DIR="$target" cargo build --release --locked --manifest-path helper/Cargo.toml
 
-mkdir -p "$HOME/.local/bin"
-install -m 755 helper/target/release/leash "$HOME/.local/bin/leash"
-install -m 755 helper/contrib/leash-watch "$HOME/.local/bin/leash-watch"
-echo "Installed leash and leash-watch to ~/.local/bin"
+mkdir -p "$bin"
+install -m 755 "$target/release/leash" "$bin/leash"
+install -m 755 helper/contrib/leash-watch "$bin/leash-watch"
+echo "Installed leash and leash-watch to $bin"
 
-rule=/etc/udev/rules.d/70-leash.rules
+rule=$root/etc/udev/rules.d/70-leash.rules
+if [[ -n $root ]]; then
+  install -Dm 644 helper/contrib/70-leash.rules "$rule"
+  echo "Staged leash under $root"
+  exit 0
+fi
 if ! cmp -s helper/contrib/70-leash.rules "$rule" 2>/dev/null; then
   echo "Installing $rule (needs sudo) so your user can open the mouse's settings interface."
   sudo install -m 644 helper/contrib/70-leash.rules "$rule"
