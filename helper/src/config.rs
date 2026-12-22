@@ -343,4 +343,19 @@ mod tests {
             [0x80, 0x02, 0x04]
         );
     }
+
+    #[test]
+    fn colors_require_six_hex_digits_with_at_most_one_hash() {
+        for valid in ["#01FFaa", "01ffaa"] {
+            assert_eq!(parse_color(valid).ok(), Some([1, 255, 170]));
+        }
+        for invalid in [
+            "+12345", "#+12345", "##ff8800", "fff", "#0123456", "#ffzz00",
+        ] {
+            assert!(
+                matches!(parse_color(invalid), Err(Error::Usage(_))),
+                "{invalid}"
+            );
+        }
+    }
 }
