@@ -511,4 +511,14 @@ mod tests {
         let result = read_until_status(&mut file, Duration::from_secs(1));
         assert!(matches!(result, Err(Error::Io(_))));
     }
+
+    #[test]
+    fn settings_interface_must_belong_to_the_matching_hid_device() {
+        for wrong in [
+            "/usb1/1-1:1.2/1-1.1:1.0/0003:089D:062F.0003/hidraw/hidraw7",
+            "/usb1/1-1:1.2/0003:089D:062F0.0003/hidraw/hidraw7",
+        ] {
+            assert!(!is_vendor_interface(wrong), "{wrong}");
+        }
+    }
 }
