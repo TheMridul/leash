@@ -226,6 +226,16 @@ pub fn watch(path: &Path, mut on_observation: impl FnMut(Observation)) -> Result
     }
 }
 
+fn read_report(file: &mut File, buffer: &mut [u8]) -> io::Result<usize> {
+    match file.read(buffer)? {
+        0 => Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "receiver stopped sending reports",
+        )),
+        received => Ok(received),
+    }
+}
+
 fn read_until_status(file: &mut File, timeout: Duration) -> Result<Observation, Error> {
     let deadline = Instant::now() + timeout;
     loop {
@@ -242,16 +252,10 @@ fn read_until_status(file: &mut File, timeout: Duration) -> Result<Observation, 
         }
 
         let mut report = [0; WIRE_LEN];
-        let received = match file.read(&mut report) {
+        let received = match read_report(file, &mut report) {
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             result => result.map_err(Error::Io)?,
         };
-        if received == 0 {
-            return Err(Error::Io(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "receiver stopped sending reports",
-            )));
-        }
         if debug {
             eprintln!("debug: read {received} bytes: {:02x?}", &report[..received]);
         }
@@ -280,7 +284,7 @@ impl Session {
     fn drain(&mut self) -> Result<(), Error> {
         let mut scratch = [0u8; 64];
         while wait_readable(&self.file, Duration::from_millis(1))? {
-            let _ = self.file.read(&mut scratch)?;
+            read_report(&mut self.file, &mut scratch)?;
         }
         Ok(())
     }
@@ -297,7 +301,7 @@ impl Session {
                 return Err(Error::Timeout);
             }
             let mut reply = [0u8; settings::REPORT_LEN];
-            let received = self.file.read(&mut reply)?;
+            let received = read_report(&mut self.file, &mut reply)?;
             if received == settings::REPORT_LEN && reply[0] == frame[0] {
                 std::thread::sleep(Duration::from_millis(20));
                 return Ok(reply);
