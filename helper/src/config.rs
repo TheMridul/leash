@@ -653,4 +653,26 @@ mod tests {
             prop_assert_eq!(status.charging, frame[12] != 0);
         }
     }
+
+    #[test]
+    fn get_rejects_impossible_stage_counts_and_active_indices() {
+        for header in [0x00, 0x07, 0x55, 0xf6] {
+            let mut dpi = dpi_reply(&stock_dpi());
+            dpi[4] = header;
+            let mut receiver = Receiver::new([
+                awake(),
+                reply(CMD_READ_RATE, &[1]),
+                dpi,
+                reply(CMD_READ_COLORS, &[0; 18]),
+                reply(CMD_READ_BUTTONS, &DEFAULT_BUTTONS.concat()),
+            ]);
+            assert!(
+                matches!(
+                    read_all(&mut receiver),
+                    Err(Error::Protocol(ProtoError::Malformed(_)))
+                ),
+                "DPI header {header:#04x}"
+            );
+        }
+    }
 }
