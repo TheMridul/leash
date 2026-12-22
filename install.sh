@@ -14,10 +14,11 @@ if ! command -v cargo >/dev/null; then
 fi
 
 echo "Building the helper..."
-cargo build --release --locked --manifest-path helper/Cargo.toml
+target=${CARGO_TARGET_DIR:-helper/target}
+CARGO_TARGET_DIR="$target" cargo build --release --locked --manifest-path helper/Cargo.toml
 
 mkdir -p "$bin"
-install -m 755 helper/target/release/leash "$bin/leash"
+install -m 755 "$target/release/leash" "$bin/leash"
 install -m 755 helper/contrib/leash-watch "$bin/leash-watch"
 echo "Installed leash and leash-watch to $bin"
 
