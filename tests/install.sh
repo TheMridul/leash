@@ -61,8 +61,30 @@ export CARGO_TARGET_DIR="$tmp/custom target"
 "$src/install.sh"
 cmp "$CARGO_TARGET_DIR/release/leash" "$bin/leash"
 cmp "$src/helper/contrib/70-leash.rules" "$rule"
+# Run the installed wrapper against a simulated event stream.
 mkdir -p "$(dirname "$cache")"
-touch "$cache" "$bin/other" "$(dirname "$rule")/other.rules"
+printf '%s\n' '{"available":true,"percentage":40}' > "$cache"
+cat > "$bin/leash" <<'SH'
+#!/bin/sh
+[ "$*" = "watch --json --device fake" ] || exit 1
+echo '{"available":true,"percentage":75}'
+echo '{"dpi":{"active":2,"count":5}}'
+echo '{"available":false}'
+exit 3
+SH
+status=0
+HOME="$DESTDIR$HOME" XDG_CACHE_HOME="$DESTDIR$XDG_CACHE_HOME" \
+  "$bin/leash-watch" --device fake > "$tmp/events" || status=$?
+test "$status" = 3
+diff -u - "$tmp/events" <<'EVENTS'
+{"available":true,"percentage":40}
+{"available":true,"percentage":75}
+{"dpi":{"active":2,"count":5}}
+{"available":false}
+EVENTS
+test "$(cat "$cache")" = '{"available":true,"percentage":75}'
+
+touch "$bin/other" "$(dirname "$rule")/other.rules"
 "$src/uninstall.sh"
 "$src/uninstall.sh"
 for file in "$bin/leash" "$bin/leash-watch" "$cache" "$rule"; do
