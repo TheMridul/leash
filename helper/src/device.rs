@@ -544,4 +544,34 @@ mod tests {
             )));
         }
     }
+
+    fn receiver_pair() -> (Session, std::os::unix::net::UnixDatagram) {
+        let (helper, peer) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        (
+            Session {
+                file: File::from(OwnedFd::from(helper)),
+            },
+            peer,
+        )
+    }
+
+    #[test]
+    fn settings_eof_during_drain_is_an_error() {
+        let (mut session, peer) = receiver_pair();
+        peer.send(&[]).unwrap();
+        assert!(
+            matches!(session.drain(), Err(Error::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof)
+        );
+    }
+
+    #[test]
+    fn settings_eof_cannot_be_skipped_to_accept_a_later_reply() {
+        let (mut session, peer) = receiver_pair();
+        let query = settings::read_frame(settings::CMD_STATUS);
+        peer.send(&[]).unwrap();
+        peer.send(&query).unwrap();
+        assert!(
+            matches!(session.transact(&query), Err(Error::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof)
+        );
+    }
 }
