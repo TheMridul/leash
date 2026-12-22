@@ -9,5 +9,8 @@ pub enum Observation {
     Battery(BatteryStatus),
     Unavailable,
     /// The DPI button changed the active stage (zero-based) on the mouse.
-    Dpi { active_index: u8, count: u8 },
+    Dpi {
+        active_index: u8,
+        count: u8,
+    },
 }

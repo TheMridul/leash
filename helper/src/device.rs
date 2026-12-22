@@ -382,7 +382,10 @@ mod tests {
         let result = read_until_status(&mut file, Duration::from_secs(1));
         assert!(matches!(
             result,
-            Ok(Observation::Battery(crate::domain::BatteryStatus { percentage: 55, .. }))
+            Ok(Observation::Battery(crate::domain::BatteryStatus {
+                percentage: 55,
+                ..
+            }))
         ));
     }
 

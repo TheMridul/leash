@@ -61,7 +61,9 @@ fn run() -> Result<(), (u8, String)> {
                         .ok_or_else(|| (64, "--device requires a path".to_owned()))?,
                 );
             }
-            other if other.starts_with("--") => return Err((64, format!("unknown option: {other}"))),
+            other if other.starts_with("--") => {
+                return Err((64, format!("unknown option: {other}")));
+            }
             other => positional.push(other.to_owned()),
         }
     }
@@ -74,12 +76,13 @@ fn run() -> Result<(), (u8, String)> {
         Command::Listen => device::listen(&path, Duration::from_secs(15)),
         Command::Watch => return watch(&path, json),
         Command::Get => {
-            return match config::get(&path) {
-                Ok(settings) if json => Ok(println!("{}", config::to_json(&settings))),
-                Ok(settings) => Ok(print!("{}", config::to_text(&settings))),
-                Err(config::Error::Asleep) if json => Ok(println!("{{\"awake\":false}}")),
-                Err(error) => Err(format_config_error(error)),
-            };
+            match config::get(&path) {
+                Ok(settings) if json => println!("{}", config::to_json(&settings)),
+                Ok(settings) => print!("{}", config::to_text(&settings)),
+                Err(config::Error::Asleep) if json => println!("{{\"awake\":false}}"),
+                Err(error) => return Err(format_config_error(error)),
+            }
+            return Ok(());
         }
         Command::Set => return config::set(&path, &positional).map_err(format_config_error),
     }
@@ -132,10 +135,25 @@ fn print_observation(observation: Observation, json: bool) {
         ),
         (Observation::Unavailable, true) => println!("{{\"available\":false}}"),
         (Observation::Unavailable, false) => println!("Battery unavailable"),
-        (Observation::Dpi { active_index, count }, true) => {
-            println!("{{\"dpi\":{{\"active\":{},\"count\":{count}}}}}", active_index + 1)
+        (
+            Observation::Dpi {
+                active_index,
+                count,
+            },
+            true,
+        ) => {
+            println!(
+                "{{\"dpi\":{{\"active\":{},\"count\":{count}}}}}",
+                active_index + 1
+            )
         }
-        (Observation::Dpi { active_index, count }, false) => {
+        (
+            Observation::Dpi {
+                active_index,
+                count,
+            },
+            false,
+        ) => {
             println!("DPI stage {} of {count}", active_index + 1)
         }
     }
@@ -146,7 +164,10 @@ fn format_config_error(error: config::Error) -> (u8, String) {
         config::Error::Device(error) => format_error(error),
         config::Error::Protocol(error) => (4, format!("mouse rejected the command: {error:?}")),
         config::Error::Usage(message) => (64, message),
-        config::Error::Asleep => (5, "mouse is asleep or off; move it and try again".to_owned()),
+        config::Error::Asleep => (
+            5,
+            "mouse is asleep or off; move it and try again".to_owned(),
+        ),
         config::Error::Unverified(what) => (6, format!("{what} did not read back as written")),
     }
 }

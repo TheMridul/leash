@@ -55,7 +55,10 @@ fn decode_payload(payload: &[u8]) -> Result<Observation, DecodeError> {
             if !(1..=6).contains(&count) || active_index >= count {
                 return Err(DecodeError::UnknownReport);
             }
-            Ok(Observation::Dpi { active_index, count })
+            Ok(Observation::Dpi {
+                active_index,
+                count,
+            })
         }
         _ => Err(DecodeError::UnknownReport),
     }
@@ -76,9 +79,9 @@ mod tests {
 
     // Reply captured from the receiver on 2026-12-17 with the mouse at 60%.
     const CAPTURED_STATUS: [u8; 32] = [
-        0x30, 0x00, 0x01, 0x0b, 0x4d, 0x31, 0x35, 0x32, 0x01, 0x23, 0x11, 0xaa, 0x00, 0x3c,
-        0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x01,
+        0x30, 0x00, 0x01, 0x0b, 0x4d, 0x31, 0x35, 0x32, 0x01, 0x23, 0x11, 0xaa, 0x00, 0x3c, 0x01,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x01,
     ];
 
     #[test]
@@ -97,7 +100,10 @@ mod tests {
         let mut report = [0; 32];
         report[0] = 0x30;
         report[1] = 0x02;
-        assert_eq!(decode_wire_report(&report), Err(DecodeError::DeviceError(2)));
+        assert_eq!(
+            decode_wire_report(&report),
+            Err(DecodeError::DeviceError(2))
+        );
     }
 
     #[test]
@@ -148,7 +154,10 @@ mod tests {
         report[2] = 0x40;
         assert_eq!(
             decode_wire_report(&report),
-            Ok(Observation::Dpi { active_index: 2, count: 5 })
+            Ok(Observation::Dpi {
+                active_index: 2,
+                count: 5
+            })
         );
     }
 

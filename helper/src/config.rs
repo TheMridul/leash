@@ -3,9 +3,16 @@
 use std::path::Path;
 
 use crate::device::{Error as DeviceError, Session};
-use crate::settings::{self as proto, Dpi, Error as ProtoError, Rgb, Slot, BUTTONS, STAGES};
+use crate::settings::{self as proto, BUTTONS, Dpi, Error as ProtoError, Rgb, STAGES, Slot};
 
-pub const BUTTON_NAMES: [&str; BUTTONS] = ["left", "right", "middle", "side-back", "side-forward", "top"];
+pub const BUTTON_NAMES: [&str; BUTTONS] = [
+    "left",
+    "right",
+    "middle",
+    "side-back",
+    "side-forward",
+    "top",
+];
 
 pub enum Error {
     Device(DeviceError),
@@ -24,7 +31,10 @@ impl From<DeviceError> for Error {
 impl From<ProtoError> for Error {
     fn from(value: ProtoError) -> Self {
         match value {
-            ProtoError::Reply { cmd: proto::CMD_STATUS, status: 2 } => Self::Asleep,
+            ProtoError::Reply {
+                cmd: proto::CMD_STATUS,
+                status: 2,
+            } => Self::Asleep,
             other => Self::Protocol(other),
         }
     }
@@ -61,7 +71,11 @@ fn read_status(session: &mut Session) -> Result<Status, Error> {
         return Err(Error::Asleep);
     }
     Ok(Status {
-        model: data[0..4].iter().filter(|b| b.is_ascii_alphanumeric()).map(|b| *b as char).collect(),
+        model: data[0..4]
+            .iter()
+            .filter(|b| b.is_ascii_alphanumeric())
+            .map(|b| *b as char)
+            .collect(),
         battery: data[9].min(100),
         charging: data[8] != 0,
     })
@@ -73,7 +87,13 @@ pub fn read_all(session: &mut Session) -> Result<Settings, Error> {
     let dpi = proto::decode_dpi(&read(session, proto::CMD_READ_DPI)?);
     let colors = proto::decode_colors(&read(session, proto::CMD_READ_COLORS)?);
     let buttons = proto::decode_buttons(&read(session, proto::CMD_READ_BUTTONS)?);
-    Ok(Settings { status, rate, dpi, colors, buttons })
+    Ok(Settings {
+        status,
+        rate,
+        dpi,
+        colors,
+        buttons,
+    })
 }
 
 pub fn to_json(settings: &Settings) -> String {
@@ -91,7 +111,12 @@ pub fn to_json(settings: &Settings) -> String {
             .buttons
             .iter()
             .zip(BUTTON_NAMES)
-            .map(|(slot, name)| format!("{{\"button\":\"{name}\",\"action\":\"{}\"}}", proto::describe_slot(*slot)))
+            .map(|(slot, name)| {
+                format!(
+                    "{{\"button\":\"{name}\",\"action\":\"{}\"}}",
+                    proto::describe_slot(*slot)
+                )
+            })
             .collect(),
     );
     format!(
@@ -114,7 +139,11 @@ pub fn to_text(settings: &Settings) -> String {
         "Model {}  battery {}%{}\nPolling rate {} Hz\nDPI stages ({} enabled, stage {} active):\n",
         settings.status.model,
         settings.status.battery,
-        if settings.status.charging { " (charging)" } else { "" },
+        if settings.status.charging {
+            " (charging)"
+        } else {
+            ""
+        },
         settings.rate,
         settings.dpi.count,
         settings.dpi.active + 1
@@ -130,7 +159,8 @@ pub fn to_text(settings: &Settings) -> String {
 }
 
 fn parse_number<T: std::str::FromStr>(text: &str, what: &str) -> Result<T, Error> {
-    text.parse().map_err(|_| Error::Usage(format!("{what} must be a number, not {text}")))
+    text.parse()
+        .map_err(|_| Error::Usage(format!("{what} must be a number, not {text}")))
 }
 
 fn parse_stage(text: &str) -> Result<usize, Error> {
@@ -145,7 +175,12 @@ fn parse_button(text: &str) -> Result<usize, Error> {
     BUTTON_NAMES
         .iter()
         .position(|name| *name == text)
-        .ok_or_else(|| Error::Usage(format!("button must be one of {}, not {text}", BUTTON_NAMES.join(", "))))
+        .ok_or_else(|| {
+            Error::Usage(format!(
+                "button must be one of {}, not {text}",
+                BUTTON_NAMES.join(", ")
+            ))
+        })
 }
 
 fn parse_color(text: &str) -> Result<Rgb, Error> {
@@ -169,7 +204,9 @@ pub fn set(path: &Path, args: &[String]) -> Result<(), Error> {
             let hz: u32 = parse_number(hz, "rate")?;
             write(&mut session, &proto::rate_frame(hz)?)?;
             let now = proto::decode_rate(&read(&mut session, proto::CMD_READ_RATE)?)?;
-            (now == hz).then_some(()).ok_or(Error::Unverified("polling rate"))
+            (now == hz)
+                .then_some(())
+                .ok_or(Error::Unverified("polling rate"))
         }
         ("dpi", [stage, value]) => {
             let mut dpi = proto::decode_dpi(&read(&mut session, proto::CMD_READ_DPI)?);
@@ -192,14 +229,18 @@ pub fn set(path: &Path, args: &[String]) -> Result<(), Error> {
             colors[parse_stage(stage)?] = parse_color(color)?;
             write(&mut session, &proto::colors_frame(&colors))?;
             let now = proto::decode_colors(&read(&mut session, proto::CMD_READ_COLORS)?);
-            (now == colors).then_some(()).ok_or(Error::Unverified("colours"))
+            (now == colors)
+                .then_some(())
+                .ok_or(Error::Unverified("colours"))
         }
         ("button", [button, action]) => {
             let mut slots = proto::decode_buttons(&read(&mut session, proto::CMD_READ_BUTTONS)?);
             slots[parse_button(button)?] = proto::parse_action(action)?;
             write(&mut session, &proto::buttons_frame(&slots))?;
             let now = proto::decode_buttons(&read(&mut session, proto::CMD_READ_BUTTONS)?);
-            (now == slots).then_some(()).ok_or(Error::Unverified("buttons"))
+            (now == slots)
+                .then_some(())
+                .ok_or(Error::Unverified("buttons"))
         }
         ("macro", [button, rest @ ..]) if !rest.is_empty() => {
             let index = parse_button(button)?;
@@ -211,7 +252,9 @@ pub fn set(path: &Path, args: &[String]) -> Result<(), Error> {
             slots[index] = proto::macro_slot(index as u8);
             write(&mut session, &proto::buttons_frame(&slots))?;
             let now = proto::decode_buttons(&read(&mut session, proto::CMD_READ_BUTTONS)?);
-            (now == slots).then_some(()).ok_or(Error::Unverified("buttons"))
+            (now == slots)
+                .then_some(())
+                .ok_or(Error::Unverified("buttons"))
         }
         _ => Err(usage()),
     }
@@ -226,7 +269,9 @@ fn macro_steps(tokens: &[String]) -> Result<Vec<(proto::MacroEvent, u16)>, Error
         if let Some(ms) = token.strip_prefix("delay=") {
             delay = parse_number(ms, "delay")?;
             if !(1..=10_000).contains(&delay) {
-                return Err(Error::Usage(format!("delay must be 1-10000 ms, not {delay}")));
+                return Err(Error::Usage(format!(
+                    "delay must be 1-10000 ms, not {delay}"
+                )));
             }
             continue;
         }
@@ -263,7 +308,15 @@ mod tests {
     #[test]
     fn macro_tokens_become_presses_with_delays() {
         let steps = macro_steps(&tokens("a delay=100 b")).ok().unwrap();
-        assert_eq!(steps, vec![(KeyDown(0x04), 30), (KeyUp(0x04), 30), (KeyDown(0x05), 100), (KeyUp(0x05), 100)]);
+        assert_eq!(
+            steps,
+            vec![
+                (KeyDown(0x04), 30),
+                (KeyUp(0x04), 30),
+                (KeyDown(0x05), 100),
+                (KeyUp(0x05), 100)
+            ]
+        );
     }
 
     #[test]
@@ -275,10 +328,19 @@ mod tests {
 
     #[test]
     fn custom_shortcuts_parse_and_name_back() {
-        for chord in ["key:ctrl+shift+t", "key:super+f5", "key:alt+tab", "key:f13", "key:ctrl+alt+delete"] {
+        for chord in [
+            "key:ctrl+shift+t",
+            "key:super+f5",
+            "key:alt+tab",
+            "key:f13",
+            "key:ctrl+alt+delete",
+        ] {
             let slot = proto::parse_action(chord).unwrap();
             assert_eq!(proto::describe_slot(slot), chord);
         }
-        assert_eq!(proto::parse_action("key:SHIFT+A").unwrap(), [0x80, 0x02, 0x04]);
+        assert_eq!(
+            proto::parse_action("key:SHIFT+A").unwrap(),
+            [0x80, 0x02, 0x04]
+        );
     }
 }
