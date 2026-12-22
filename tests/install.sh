@@ -55,7 +55,11 @@ test ! -e "$HOME/.local/bin/leash"
 
 # Reinstall repairs changed files. Uninstall preserves neighbours.
 printf 'old rule\n' > "$rule"
+# A custom Cargo output directory must win over a stale default build.
+printf 'stale binary\n' > "$src/helper/target/release/leash"
+export CARGO_TARGET_DIR="$tmp/custom target"
 "$src/install.sh"
+cmp "$CARGO_TARGET_DIR/release/leash" "$bin/leash"
 cmp "$src/helper/contrib/70-leash.rules" "$rule"
 mkdir -p "$(dirname "$cache")"
 touch "$cache" "$bin/other" "$(dirname "$rule")/other.rules"
