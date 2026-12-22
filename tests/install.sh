@@ -6,6 +6,7 @@ tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
 
+unset CARGO_TARGET_DIR
 export HOME="$tmp/test home" XDG_CACHE_HOME="$tmp/test cache"
 export DESTDIR="$tmp/staged root"
 src="$tmp/plugin copy"
