@@ -1,4 +1,4 @@
-use crate::domain::{BatteryStatus, Observation};
+use crate::domain::{BatteryStatus, Observation, dpi_selection};
 
 pub const WIRE_LEN: usize = 33;
 
@@ -51,10 +51,7 @@ fn decode_payload(payload: &[u8]) -> Result<Observation, DecodeError> {
             }))
         }
         Some([0xd2, stages]) => {
-            let (active_index, count) = (stages >> 4, stages & 0x0f);
-            if !(1..=6).contains(&count) || active_index >= count {
-                return Err(DecodeError::UnknownReport);
-            }
+            let (active_index, count) = dpi_selection(*stages).ok_or(DecodeError::UnknownReport)?;
             Ok(Observation::Dpi {
                 active_index,
                 count,

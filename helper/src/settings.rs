@@ -5,6 +5,8 @@
 //! for this model (lighting, lift-off, power, factory reset) are deliberately
 //! not representable here.
 
+use crate::domain::{STAGES, dpi_selection};
+
 pub const REPORT_LEN: usize = 32;
 const DATA_LEN: usize = 27;
 
@@ -19,7 +21,6 @@ const CMD_WRITE_COLORS: u8 = 0x04;
 const CMD_WRITE_MACRO: u8 = 0x08;
 const CMD_WRITE_BUTTONS: u8 = 0x09;
 
-pub const STAGES: usize = 6;
 pub const BUTTONS: usize = 6;
 pub const DPI_MIN: u32 = 50;
 pub const DPI_MAX: u32 = 12000;
@@ -172,17 +173,19 @@ pub fn dpi_frame(dpi: &Dpi) -> Result<Frame, Error> {
     Ok(write_frame(CMD_WRITE_DPI, 1, 0x26, &data))
 }
 
-pub fn decode_dpi(data: &[u8]) -> Dpi {
+pub fn decode_dpi(data: &[u8]) -> Result<Dpi, Error> {
+    let (active, count) =
+        dpi_selection(data[0]).ok_or(Error::Malformed("invalid DPI stage selection"))?;
     let mut stages = [0u32; STAGES];
     for (index, stage) in stages.iter_mut().enumerate() {
         let at = 1 + 4 * index;
         *stage = register_to_dpi(u16::from_le_bytes([data[at], data[at + 1]]));
     }
-    Dpi {
-        active: data[0] >> 4,
-        count: data[0] & 0x0f,
+    Ok(Dpi {
+        active,
+        count,
         stages,
-    }
+    })
 }
 
 // ---- DPI stage colours ---------------------------------------------------
@@ -534,7 +537,7 @@ mod tests {
     #[test]
     fn dpi_reply_decodes() {
         let reply = hex("130001192510001000200020004000400080008000dc00dc00dc00dc00000075");
-        let dpi = decode_dpi(reply_data(CMD_READ_DPI, &reply).unwrap());
+        let dpi = decode_dpi(reply_data(CMD_READ_DPI, &reply).unwrap()).unwrap();
         assert_eq!(
             dpi,
             Dpi {
@@ -778,6 +781,21 @@ mod tests {
         }
 
         #[test]
+        fn arbitrary_dpi_replies_require_an_enabled_stage(data in any::<[u8; DATA_LEN]>()) {
+            let count = data[0] % 16;
+            let index = data[0] / 16;
+            let decoded = decode_dpi(&data);
+            prop_assert_eq!(decoded.is_ok(), index < count && count <= 6);
+            if let Ok(dpi) = decoded {
+                prop_assert_eq!((dpi.active, dpi.count), (index, count));
+                for (i, value) in dpi.stages.iter().enumerate() {
+                    let register = u16::from_le_bytes([data[1 + 4*i], data[2 + 4*i]]);
+                    prop_assert_eq!(*value, register_to_dpi(register));
+                }
+            }
+        }
+
+        #[test]
         fn dpi_writes_round_trip_in_read_layout(
             count in 1u8..=6, index: u8,
             requested in prop::array::uniform6(0u32..=15_000),
@@ -785,8 +803,8 @@ mod tests {
             let dpi = Dpi { active: index % count, count, stages: requested.map(snap_dpi) };
             let frame = dpi_frame(&dpi).unwrap();
             // A read reply omits the reserved byte at the start of a write.
-            prop_assert_eq!(decode_dpi(&frame[5..31]), dpi);
-            for pair in frame[6..30].chunks_exact(4) {
+            prop_assert_eq!(decode_dpi(&frame[5..31]), Ok(dpi));
+            for pair in frame[6..30].as_chunks::<4>().0 {
                 prop_assert_eq!(&pair[..2], &pair[2..]);
             }
         }

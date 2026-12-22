@@ -3,7 +3,8 @@
 use std::path::Path;
 
 use crate::device::{Error as DeviceError, Session};
-use crate::settings::{self as proto, BUTTONS, Dpi, Error as ProtoError, Rgb, STAGES, Slot};
+use crate::domain::STAGES;
+use crate::settings::{self as proto, BUTTONS, Dpi, Error as ProtoError, Rgb, Slot};
 
 pub const BUTTON_NAMES: [&str; BUTTONS] = [
     "left",
@@ -95,7 +96,7 @@ fn read_status(session: &mut impl Exchange) -> Result<Status, Error> {
 fn read_all(session: &mut impl Exchange) -> Result<Settings, Error> {
     let status = read_status(session)?;
     let rate = proto::decode_rate(&read(session, proto::CMD_READ_RATE)?)?;
-    let dpi = proto::decode_dpi(&read(session, proto::CMD_READ_DPI)?);
+    let dpi = proto::decode_dpi(&read(session, proto::CMD_READ_DPI)?)?;
     let colors = proto::decode_colors(&read(session, proto::CMD_READ_COLORS)?);
     let buttons = proto::decode_buttons(&read(session, proto::CMD_READ_BUTTONS)?);
     Ok(Settings {
@@ -227,17 +228,17 @@ fn set_value(session: &mut impl Exchange, what: &str, args: &[String]) -> Result
                 .ok_or(Error::Unverified("polling rate"))
         }
         ("dpi", [stage, value]) => {
-            let mut dpi = proto::decode_dpi(&read(session, proto::CMD_READ_DPI)?);
+            let mut dpi = proto::decode_dpi(&read(session, proto::CMD_READ_DPI)?)?;
             dpi.stages[parse_stage(stage)?] = proto::snap_dpi(parse_number(value, "DPI")?);
             write_dpi(session, &dpi)
         }
         ("dpi-active", [stage]) => {
-            let mut dpi = proto::decode_dpi(&read(session, proto::CMD_READ_DPI)?);
+            let mut dpi = proto::decode_dpi(&read(session, proto::CMD_READ_DPI)?)?;
             dpi.active = parse_stage(stage)? as u8;
             write_dpi(session, &dpi)
         }
         ("dpi-count", [count]) => {
-            let mut dpi = proto::decode_dpi(&read(session, proto::CMD_READ_DPI)?);
+            let mut dpi = proto::decode_dpi(&read(session, proto::CMD_READ_DPI)?)?;
             dpi.count = parse_number(count, "stage count")?;
             dpi.active = dpi.active.min(dpi.count.saturating_sub(1));
             write_dpi(session, &dpi)
@@ -305,7 +306,7 @@ fn macro_steps(tokens: &[String]) -> Result<Vec<(proto::MacroEvent, u16)>, Error
 
 fn write_dpi(session: &mut impl Exchange, dpi: &Dpi) -> Result<(), Error> {
     write(session, &proto::dpi_frame(dpi)?)?;
-    let now = proto::decode_dpi(&read(session, proto::CMD_READ_DPI)?);
+    let now = proto::decode_dpi(&read(session, proto::CMD_READ_DPI)?)?;
     (now == *dpi).then_some(()).ok_or(Error::Unverified("DPI"))
 }
 
