@@ -222,11 +222,21 @@ fn exit_with_parent() {
     unsafe { prctl(PR_SET_PDEATHSIG, SIGTERM, 0, 0, 0) };
 }
 
-pub fn watch(path: &Path, mut on_observation: impl FnMut(Observation)) -> Result<(), Error> {
+pub fn watch(path: &Path, on_observation: impl FnMut(Observation)) -> Result<(), Error> {
     exit_with_parent();
     let mut file = open_verified(path, false)?;
+    watch_reports(
+        || read_until_status(&mut file, Duration::from_secs(24 * 60 * 60)),
+        on_observation,
+    )
+}
+
+fn watch_reports(
+    mut next: impl FnMut() -> Result<Observation, Error>,
+    mut on_observation: impl FnMut(Observation),
+) -> Result<(), Error> {
     loop {
-        match read_until_status(&mut file, Duration::from_secs(24 * 60 * 60)) {
+        match next() {
             Ok(observation) => on_observation(observation),
             Err(Error::Timeout) => continue,
             Err(error) => return Err(error),
@@ -690,5 +700,35 @@ mod tests {
             prop_assert!(is_vendor_interface(&path));
             prop_assert!(!is_vendor_interface(&path.replace(":1.2/", ":1.0/")));
         }
+    }
+
+    #[test]
+    fn watch_keeps_event_order_across_timeouts_and_stops_on_disconnect() {
+        let dpi = Observation::Dpi {
+            active_index: 2,
+            count: 5,
+        };
+        let mut reports = [
+            Ok(dpi),
+            Err(Error::Timeout),
+            Ok(Observation::Unavailable),
+            Err(Error::Io(io::ErrorKind::BrokenPipe.into())),
+        ]
+        .into_iter();
+        let mut events = Vec::new();
+        let result = watch_reports(|| reports.next().unwrap(), |report| events.push(report));
+        assert_eq!(events, [dpi, Observation::Unavailable]);
+        assert!(matches!(result, Err(Error::Io(e)) if e.kind() == io::ErrorKind::BrokenPipe));
+    }
+
+    #[test]
+    fn listen_revalidates_the_path_before_opening() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("hidraw0");
+        fs::write(&file, [0; 32]).unwrap();
+        assert!(matches!(
+            listen(&file, Duration::ZERO),
+            Err(Error::NotReceiver(..))
+        ));
     }
 }

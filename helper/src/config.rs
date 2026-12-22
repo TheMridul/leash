@@ -676,4 +676,19 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn get_and_set_revalidate_paths_and_preserve_device_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hidraw7");
+        assert!(matches!(
+            get(&path),
+            Err(Error::Device(DeviceError::NotFound))
+        ));
+        assert!(matches!(set(&path, &[]), Err(Error::Usage(_))));
+        assert!(matches!(
+            set(&path, &tokens("rate 500")),
+            Err(Error::Device(DeviceError::NotFound))
+        ));
+    }
 }
