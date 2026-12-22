@@ -66,9 +66,9 @@ impl Exchange for Session {
     }
 }
 
-fn read(session: &mut impl Exchange, cmd: u8) -> Result<Vec<u8>, Error> {
+fn read(session: &mut impl Exchange, cmd: u8) -> Result<proto::Payload, Error> {
     let reply = session.transact(&proto::read_frame(cmd))?;
-    Ok(proto::reply_data(cmd, &reply)?.to_vec())
+    Ok(proto::reply_data(cmd, &reply)?)
 }
 
 fn write(session: &mut impl Exchange, frame: &proto::Frame) -> Result<(), Error> {

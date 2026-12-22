@@ -28,6 +28,9 @@ pub const DPI_MAX: u32 = 12000;
 /// A frame as it goes on the wire, without the hidraw report-ID byte.
 pub type Frame = [u8; REPORT_LEN];
 
+/// The fixed data area of a complete reply, including padding.
+pub type Payload = [u8; DATA_LEN];
+
 #[derive(Debug, Eq, PartialEq)]
 pub enum Error {
     Reply { cmd: u8, status: u8 },
@@ -58,7 +61,7 @@ pub fn read_frame(cmd: u8) -> Frame {
 }
 
 /// Checks a reply to `cmd` and returns its data bytes.
-pub fn reply_data(cmd: u8, reply: &[u8]) -> Result<&[u8], Error> {
+pub fn reply_data(cmd: u8, reply: &[u8]) -> Result<Payload, Error> {
     if reply.len() != REPORT_LEN || reply[0] != cmd {
         return Err(Error::Malformed("reply does not match the command"));
     }
@@ -68,7 +71,9 @@ pub fn reply_data(cmd: u8, reply: &[u8]) -> Result<&[u8], Error> {
             status: reply[1],
         });
     }
-    Ok(&reply[4..REPORT_LEN - 1])
+    let mut data = [0; DATA_LEN];
+    data.copy_from_slice(&reply[4..REPORT_LEN - 1]);
+    Ok(data)
 }
 
 // ---- polling rate -------------------------------------------------------
@@ -88,7 +93,7 @@ pub fn rate_frame(hz: u32) -> Result<Frame, Error> {
     Ok(write_frame(CMD_WRITE_RATE, 1, 1, &[code]))
 }
 
-pub fn decode_rate(data: &[u8]) -> Result<u32, Error> {
+pub fn decode_rate(data: &Payload) -> Result<u32, Error> {
     RATES
         .iter()
         .find(|(_, code)| *code == data[0])
@@ -173,7 +178,7 @@ pub fn dpi_frame(dpi: &Dpi) -> Result<Frame, Error> {
     Ok(write_frame(CMD_WRITE_DPI, 1, 0x26, &data))
 }
 
-pub fn decode_dpi(data: &[u8]) -> Result<Dpi, Error> {
+pub fn decode_dpi(data: &Payload) -> Result<Dpi, Error> {
     let (active, count) =
         dpi_selection(data[0]).ok_or(Error::Malformed("invalid DPI stage selection"))?;
     let mut stages = [0u32; STAGES];
@@ -200,7 +205,7 @@ pub fn colors_frame(colors: &[Rgb; STAGES]) -> Frame {
     write_frame(CMD_WRITE_COLORS, 1, 0x12, &data)
 }
 
-pub fn decode_colors(data: &[u8]) -> [Rgb; STAGES] {
+pub fn decode_colors(data: &Payload) -> [Rgb; STAGES] {
     let mut colors = [[0u8; 3]; STAGES];
     for (index, rgb) in colors.iter_mut().enumerate() {
         rgb.copy_from_slice(&data[3 * index..3 * index + 3]);
@@ -406,7 +411,7 @@ pub fn describe_slot(slot: Slot) -> String {
     format!("raw:{:02x}{:02x}{:02x}", slot[0], slot[1], slot[2])
 }
 
-pub fn decode_buttons(data: &[u8]) -> [Slot; BUTTONS] {
+pub fn decode_buttons(data: &Payload) -> [Slot; BUTTONS] {
     let mut slots = [[0u8; 3]; BUTTONS];
     for (index, slot) in slots.iter_mut().enumerate() {
         slot.copy_from_slice(&data[3 * index..3 * index + 3]);
@@ -537,7 +542,7 @@ mod tests {
     #[test]
     fn dpi_reply_decodes() {
         let reply = hex("130001192510001000200020004000400080008000dc00dc00dc00dc00000075");
-        let dpi = decode_dpi(reply_data(CMD_READ_DPI, &reply).unwrap()).unwrap();
+        let dpi = decode_dpi(&reply_data(CMD_READ_DPI, &reply).unwrap()).unwrap();
         assert_eq!(
             dpi,
             Dpi {
@@ -587,7 +592,7 @@ mod tests {
             hex("04000112ff000000ff000000ffff00ffffff00ffff00000000000000000000f7")
         );
         let reply = hex("14000112ff000004ff000000ffff00ffffff0000ffff000000000000000000fb");
-        let colors = decode_colors(reply_data(CMD_READ_COLORS, &reply).unwrap());
+        let colors = decode_colors(&reply_data(CMD_READ_COLORS, &reply).unwrap());
         assert_eq!(colors[1], [0x04, 0xff, 0x00]);
         assert_eq!(colors[5], [0x00, 0xff, 0xff]);
     }
@@ -620,7 +625,7 @@ mod tests {
     #[test]
     fn button_reply_decodes_and_names_slots() {
         let reply = hex("11000112200100200200200400800119800106500100000000000000000000d9");
-        let slots = decode_buttons(reply_data(CMD_READ_BUTTONS, &reply).unwrap());
+        let slots = decode_buttons(&reply_data(CMD_READ_BUTTONS, &reply).unwrap());
         let names: Vec<String> = slots.iter().map(|slot| describe_slot(*slot)).collect();
         assert_eq!(
             names,
@@ -764,12 +769,12 @@ mod tests {
                 prop_assert_eq!(reply_data(cmd, &reply), Err(Error::Reply { cmd, status }));
             }
             reply[1] = 0;
-            prop_assert_eq!(reply_data(cmd, &reply), Ok(&reply[4..31]));
+            prop_assert_eq!(reply_data(cmd, &reply).unwrap(), &reply[4..31]);
             prop_assert!(reply_data(!cmd, &reply).is_err());
         }
 
         #[test]
-        fn rate_codes_are_exact(data in any::<[u8; DATA_LEN]>()) {
+        fn rate_codes_are_exact(data in any::<Payload>()) {
             match data[0] {
                 1 | 2 | 4 | 8 => {
                     let hz = decode_rate(&data).unwrap();
@@ -781,7 +786,7 @@ mod tests {
         }
 
         #[test]
-        fn arbitrary_dpi_replies_require_an_enabled_stage(data in any::<[u8; DATA_LEN]>()) {
+        fn arbitrary_dpi_replies_require_an_enabled_stage(data in any::<Payload>()) {
             let count = data[0] % 16;
             let index = data[0] / 16;
             let decoded = decode_dpi(&data);
@@ -803,14 +808,16 @@ mod tests {
             let dpi = Dpi { active: index % count, count, stages: requested.map(snap_dpi) };
             let frame = dpi_frame(&dpi).unwrap();
             // A read reply omits the reserved byte at the start of a write.
-            prop_assert_eq!(decode_dpi(&frame[5..31]), Ok(dpi));
+            let mut data = [0; DATA_LEN];
+            data[..25].copy_from_slice(&frame[5..30]);
+            prop_assert_eq!(decode_dpi(&data), Ok(dpi));
             for pair in frame[6..30].as_chunks::<4>().0 {
                 prop_assert_eq!(&pair[..2], &pair[2..]);
             }
         }
 
         #[test]
-        fn arbitrary_tables_preserve_every_slot_and_ignore_padding(data in any::<[u8; DATA_LEN]>()) {
+        fn arbitrary_tables_preserve_every_slot_and_ignore_padding(data in any::<Payload>()) {
             let slots = decode_buttons(&data);
             let colors = decode_colors(&data);
             for frame in [buttons_frame(&slots), colors_frame(&colors)] {
