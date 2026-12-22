@@ -690,4 +690,124 @@ mod tests {
             })
         );
     }
+
+    use proptest::prelude::*;
+
+    #[test]
+    fn queries_are_zero_padded_and_reply_commands_must_match() {
+        for cmd in [
+            CMD_STATUS,
+            CMD_READ_BUTTONS,
+            CMD_READ_RATE,
+            CMD_READ_DPI,
+            CMD_READ_COLORS,
+        ] {
+            let query = read_frame(cmd);
+            assert_eq!(query[0], cmd);
+            assert_eq!(&query[1..], &[0; 31]);
+            assert!(matches!(
+                reply_data(cmd + 1, &query),
+                Err(Error::Malformed(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn all_named_actions_and_supported_keys_round_trip() {
+        for action in MOUSE_ACTIONS
+            .iter()
+            .map(|a| a.0)
+            .chain(MEDIA_ACTIONS.iter().map(|a| a.0))
+            .chain(["dpi-loop"])
+        {
+            assert_eq!(describe_slot(parse_action(action).unwrap()), action);
+        }
+        for usage in 0..=255 {
+            if let Some(name) = key_name(usage) {
+                assert_eq!(parse_macro_key(&name), Ok(usage));
+                let slot = [0x80, 0x0f, usage];
+                assert_eq!(parse_action(&describe_slot(slot)), Ok(slot));
+            }
+        }
+        for bad in ["key:a+b", "key:f0", "key:f25", "key:ctrl+", "key:ctrl++a"] {
+            assert!(parse_action(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn macros_must_fit_the_four_bit_packet_count() {
+        let step = (MacroEvent::KeyDown(4), 1);
+        assert!(macro_frames(6, &[step]).is_err());
+        assert!(macro_frames(0, &[]).is_err());
+        // One button byte and 101 four-byte events fill exactly 15 packets.
+        let frames = macro_frames(5, &[step; 101]).unwrap();
+        assert_eq!(frames.len(), 15);
+        assert_eq!(frames[14][2..4], [0xef, 27]);
+        assert!(macro_frames(5, &[step; 102]).is_err());
+    }
+
+    proptest! {
+        #[test]
+        fn replies_require_a_complete_matching_success_frame(
+            cmd: u8, status: u8, mut reply in any::<Frame>(),
+            bytes in prop::collection::vec(any::<u8>(), 0..70),
+        ) {
+            if bytes.len() != REPORT_LEN {
+                prop_assert!(reply_data(cmd, &bytes).is_err());
+            }
+            reply[0] = cmd;
+            reply[1] = status;
+            if status != 0 {
+                prop_assert_eq!(reply_data(cmd, &reply), Err(Error::Reply { cmd, status }));
+            }
+            reply[1] = 0;
+            prop_assert_eq!(reply_data(cmd, &reply), Ok(&reply[4..31]));
+            prop_assert!(reply_data(!cmd, &reply).is_err());
+        }
+
+        #[test]
+        fn rate_codes_are_exact(data in any::<[u8; DATA_LEN]>()) {
+            match data[0] {
+                1 | 2 | 4 | 8 => {
+                    let hz = decode_rate(&data).unwrap();
+                    prop_assert_eq!(hz, 1000 / u32::from(data[0]));
+                    prop_assert_eq!(rate_frame(hz).unwrap()[4], data[0]);
+                }
+                _ => prop_assert!(decode_rate(&data).is_err()),
+            }
+        }
+
+        #[test]
+        fn dpi_writes_round_trip_in_read_layout(
+            count in 1u8..=6, index: u8,
+            requested in prop::array::uniform6(0u32..=15_000),
+        ) {
+            let dpi = Dpi { active: index % count, count, stages: requested.map(snap_dpi) };
+            let frame = dpi_frame(&dpi).unwrap();
+            // A read reply omits the reserved byte at the start of a write.
+            prop_assert_eq!(decode_dpi(&frame[5..31]), dpi);
+            for pair in frame[6..30].chunks_exact(4) {
+                prop_assert_eq!(&pair[..2], &pair[2..]);
+            }
+        }
+
+        #[test]
+        fn arbitrary_tables_preserve_every_slot_and_ignore_padding(data in any::<[u8; DATA_LEN]>()) {
+            let slots = decode_buttons(&data);
+            let colors = decode_colors(&data);
+            for frame in [buttons_frame(&slots), colors_frame(&colors)] {
+                prop_assert_eq!(&frame[4..22], &data[..18]);
+                prop_assert_eq!(&frame[22..31], &[0; 9]);
+                prop_assert_eq!(frame[31], data[..18].iter().copied().map(u16::from).sum::<u16>() as u8);
+            }
+            for slot in slots {
+                let name = describe_slot(slot);
+                if name.starts_with("raw:") {
+                    prop_assert_eq!(name, format!("raw:{:02x}{:02x}{:02x}", slot[0], slot[1], slot[2]));
+                } else if name != "macro" {
+                    prop_assert_eq!(parse_action(&name), Ok(slot));
+                }
+            }
+        }
+    }
 }

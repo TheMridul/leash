@@ -176,4 +176,55 @@ mod tests {
             }))
         );
     }
+
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn only_unnumbered_32_byte_payloads_are_accepted(
+            payload in any::<[u8; 32]>(),
+            id in 1u8..=255,
+            bytes in prop::collection::vec(any::<u8>(), 0..100),
+        ) {
+            let mut numbered = [0; 33];
+            numbered[1..].copy_from_slice(&payload);
+            prop_assert_eq!(decode_wire_report(&numbered), decode_wire_report(&payload));
+            numbered[0] = id;
+            prop_assert_eq!(decode_wire_report(&numbered), Err(DecodeError::UnknownReport));
+            if !matches!(bytes.len(), 32 | 33) {
+                prop_assert_eq!(decode_wire_report(&bytes), Err(DecodeError::WrongLength(bytes.len())));
+            }
+        }
+
+        #[test]
+        fn status_and_connection_agree_on_battery_and_power(
+            mut payload in any::<[u8; 32]>(),
+            percentage: u8,
+            power_code: u8,
+        ) {
+            let expected = if percentage <= 100 {
+                Ok(Observation::Battery(BatteryStatus { percentage, power_code }))
+            } else {
+                Err(DecodeError::InvalidPercentage(percentage))
+            };
+            payload[..2].copy_from_slice(&[0x30, 0]);
+            payload[12..15].copy_from_slice(&[power_code, percentage, 1]);
+            prop_assert_eq!(&decode_wire_report(&payload), &expected);
+            payload[..4].copy_from_slice(&[0xd1, 1, percentage, power_code]);
+            prop_assert_eq!(decode_wire_report(&payload), expected);
+        }
+
+        #[test]
+        fn dpi_events_only_select_enabled_stages(mut payload in any::<[u8; 32]>()) {
+            payload[0] = 0xd2;
+            let active_index = payload[1] / 16;
+            let count = payload[1] % 16;
+            let expected = if active_index < count && count <= 6 {
+                Ok(Observation::Dpi { active_index, count })
+            } else {
+                Err(DecodeError::UnknownReport)
+            };
+            prop_assert_eq!(decode_wire_report(&payload), expected);
+        }
+    }
 }

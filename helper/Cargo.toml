@@ -6,5 +6,7 @@ license = "MIT"
 repository = "https://github.com/TheMridul/leash"
 description = "Battery and settings for the daWg Slay 50 mouse on Linux"
 
-[dependencies]
-
+[dev-dependencies]
+proptest = { version = "1", default-features = false, features = ["std"] }
+serde_json = "1"
+tempfile = "3"
