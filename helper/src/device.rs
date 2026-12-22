@@ -40,18 +40,22 @@ impl From<DecodeError> for Error {
 }
 
 pub fn discover(explicit: Option<&Path>) -> Result<PathBuf, Error> {
+    discover_in(explicit, Path::new(DEV_DIR), Path::new(SYSFS_HIDRAW))
+}
+
+fn discover_in(explicit: Option<&Path>, dev_dir: &Path, sysfs: &Path) -> Result<PathBuf, Error> {
     if let Some(path) = explicit {
-        return resolve(path, Path::new(DEV_DIR), Path::new(SYSFS_HIDRAW)).map(|node| node.path);
+        return resolve(path, dev_dir, sysfs).map(|node| node.path);
     }
 
     let mut matches = Vec::new();
-    let entries = fs::read_dir(SYSFS_HIDRAW).map_err(Error::Io)?;
+    let entries = fs::read_dir(sysfs).map_err(Error::Io)?;
     for entry in entries.flatten() {
         let Ok(target) = fs::canonicalize(entry.path()) else {
             continue;
         };
         if is_vendor_interface(&target.to_string_lossy()) {
-            matches.push(PathBuf::from(DEV_DIR).join(entry.file_name()));
+            matches.push(dev_dir.join(entry.file_name()));
         }
     }
 
@@ -191,10 +195,14 @@ fn open_verified(path: &Path, write: bool) -> Result<File, Error> {
 
 pub fn listen(path: &Path, timeout: Duration) -> Result<Observation, Error> {
     let mut file = open_verified(path, false)?;
+    listen_for_battery(&mut file, timeout)
+}
+
+fn listen_for_battery(file: &mut File, timeout: Duration) -> Result<Observation, Error> {
     let deadline = Instant::now() + timeout;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
-        match read_until_status(&mut file, remaining)? {
+        match read_until_status(file, remaining)? {
             Observation::Dpi { .. } => continue,
             observation => return Ok(observation),
         }
@@ -410,18 +418,17 @@ mod tests {
     /// A scratch directory with a fake `/dev` and `/sys/class/hidraw`, where
     /// `hidraw7` is listed as the receiver's interface 2 with device 1:3.
     struct Fixture {
-        root: PathBuf,
+        root: tempfile::TempDir,
         dev: PathBuf,
         sysfs: PathBuf,
     }
 
     impl Fixture {
-        fn new(name: &str, vendor: &str) -> Self {
-            let root = std::env::temp_dir().join(format!("leash-{name}-{}", std::process::id()));
-            let _ = fs::remove_dir_all(&root);
-            let dev = root.join("dev");
-            let sysfs = root.join("sys/class/hidraw");
-            let device = root.join(format!(
+        fn new(vendor: &str) -> Self {
+            let root = tempfile::tempdir().unwrap();
+            let dev = root.path().join("dev");
+            let sysfs = root.path().join("sys/class/hidraw");
+            let device = root.path().join(format!(
                 "sys/devices/pci0000:00/usb1/1-1/1-1:1.2/{vendor}.0003/hidraw/hidraw7"
             ));
             fs::create_dir_all(&dev).unwrap();
@@ -437,19 +444,13 @@ mod tests {
         }
     }
 
-    impl Drop for Fixture {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.root);
-        }
-    }
-
     fn refused(result: Result<File, Error>) -> bool {
         matches!(result, Err(Error::NotReceiver(..)))
     }
 
     #[test]
     fn regular_file_with_a_listed_name_is_refused() {
-        let fixture = Fixture::new("regular", "0003:089D:062F");
+        let fixture = Fixture::new("0003:089D:062F");
         let node = fixture.dev.join("hidraw7");
         fs::write(&node, "keep").unwrap();
 
@@ -459,8 +460,8 @@ mod tests {
 
     #[test]
     fn symlink_to_an_unrelated_file_is_refused() {
-        let fixture = Fixture::new("symlink", "0003:089D:062F");
-        let notes = fixture.root.join("notes.txt");
+        let fixture = Fixture::new("0003:089D:062F");
+        let notes = fixture.root.path().join("notes.txt");
         fs::write(&notes, "keep").unwrap();
         let link = fixture.dev.join("hidraw7");
         std::os::unix::fs::symlink(&notes, &link).unwrap();
@@ -471,8 +472,8 @@ mod tests {
 
     #[test]
     fn hidraw_name_outside_dev_is_refused() {
-        let fixture = Fixture::new("outside", "0003:089D:062F");
-        let elsewhere = fixture.root.join("hidraw7");
+        let fixture = Fixture::new("0003:089D:062F");
+        let elsewhere = fixture.root.path().join("hidraw7");
         fs::write(&elsewhere, "keep").unwrap();
 
         assert!(refused(fixture.open(&elsewhere)));
@@ -480,7 +481,7 @@ mod tests {
 
     #[test]
     fn other_vendor_in_sysfs_is_refused() {
-        let fixture = Fixture::new("vendor", "0003:046D:C52B");
+        let fixture = Fixture::new("0003:046D:C52B");
         let node = fixture.dev.join("hidraw7");
         fs::write(&node, "keep").unwrap();
 
@@ -492,7 +493,7 @@ mod tests {
 
     #[test]
     fn missing_path_is_not_found() {
-        let fixture = Fixture::new("missing", "0003:089D:062F");
+        let fixture = Fixture::new("0003:089D:062F");
         assert!(matches!(
             fixture.open(&fixture.dev.join("hidraw7")),
             Err(Error::NotFound)
@@ -577,5 +578,117 @@ mod tests {
         assert!(
             matches!(session.transact(&query), Err(Error::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof)
         );
+    }
+
+    #[test]
+    fn discovery_handles_stale_links_multiple_devices_and_explicit_aliases() {
+        use std::os::unix::fs::symlink;
+        let fixture = Fixture::new("0003:089d:062f");
+        let find = |path| discover_in(path, &fixture.dev, &fixture.sysfs);
+        let primary = fixture.dev.join("hidraw7");
+        fs::write(&primary, []).unwrap();
+        let alias = fixture.root.path().join("alias");
+        symlink(&primary, &alias).unwrap();
+        symlink("missing", fixture.sysfs.join("hidraw8")).unwrap();
+        assert_eq!(find(None).unwrap(), primary);
+
+        let second = fixture
+            .root
+            .path()
+            .join("usb/2-1:1.2/0003:088D:062E.0001/hidraw/hidraw9");
+        fs::create_dir_all(&second).unwrap();
+        symlink(second, fixture.sysfs.join("hidraw9")).unwrap();
+        let Err(Error::Ambiguous(mut paths)) = find(None) else {
+            panic!("expected ambiguity")
+        };
+        paths.sort();
+        assert_eq!(paths, [primary.clone(), fixture.dev.join("hidraw9")]);
+        assert_eq!(find(Some(&alias)).unwrap(), primary);
+        fs::write(fixture.sysfs.join("hidraw7/dev"), "bad").unwrap();
+        assert!(matches!(find(Some(&alias)), Err(Error::NotReceiver(..))));
+    }
+
+    #[test]
+    fn discovery_ignores_unrelated_devices() {
+        let fixture = Fixture::new("0003:046D:C52B");
+        assert!(matches!(
+            discover_in(None, &fixture.dev, &fixture.sysfs),
+            Err(Error::NotFound)
+        ));
+    }
+
+    #[test]
+    fn listen_skips_unknown_and_dpi_events_and_returns_battery() {
+        let (mut session, peer) = receiver_pair();
+        peer.send(&[0xff; 32]).unwrap();
+        let mut report = [0; 32];
+        report[..2].copy_from_slice(&[0xd2, 0x25]);
+        peer.send(&report).unwrap();
+        report[..4].copy_from_slice(&[0xd1, 1, 100, 2]);
+        peer.send(&report).unwrap();
+        assert_eq!(
+            listen_for_battery(&mut session.file, Duration::from_secs(1)).unwrap(),
+            Observation::Battery(crate::domain::BatteryStatus {
+                percentage: 100,
+                power_code: 2
+            })
+        );
+    }
+
+    #[test]
+    fn passive_timeout_and_truncation_are_distinct() {
+        let (mut session, peer) = receiver_pair();
+        assert!(matches!(
+            read_until_status(&mut session.file, Duration::ZERO),
+            Err(Error::Timeout)
+        ));
+        peer.send(&[0xd1, 1]).unwrap();
+        assert!(matches!(
+            read_until_status(&mut session.file, Duration::from_secs(1)),
+            Err(Error::Protocol(DecodeError::WrongLength(2)))
+        ));
+    }
+
+    #[test]
+    fn transaction_drains_stale_data_and_waits_for_a_full_matching_reply() {
+        let (mut session, peer) = receiver_pair();
+        let query = settings::read_frame(settings::CMD_READ_RATE);
+        peer.send(&query).unwrap();
+        session.drain().unwrap();
+        peer.send(&query[..5]).unwrap();
+        peer.send(&settings::read_frame(settings::CMD_STATUS))
+            .unwrap();
+        let mut reply = query;
+        reply[4] = 2;
+        peer.send(&reply).unwrap();
+        assert_eq!(session.transact(&query).unwrap(), reply);
+        peer.set_nonblocking(true).unwrap();
+        let mut sent = [0xff; 64];
+        assert_eq!(peer.recv(&mut sent).unwrap(), 33);
+        assert_eq!(sent[0], 0);
+        assert_eq!(&sent[1..33], &query);
+    }
+
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn sysfs_numbers_round_trip(major in 0u64..4096, minor in 0u64..1<<20) {
+            let attribute = format!("{major}:{minor}\n");
+            prop_assert_eq!(parse_dev_number(&attribute), Some((major, minor)));
+            let dev = (major << 8) | (minor & 255) | ((minor >> 8) << 20);
+            prop_assert_eq!((dev_major(dev), dev_minor(dev)), (major, minor));
+            let bad = format!("{major}:{minor}:0");
+            prop_assert_eq!(parse_dev_number(&bad), None);
+        }
+
+        #[test]
+        fn hidraw_names_accept_only_decimal_suffixes(suffix in "[0-9a-z./_-]{0,12}", index: u32) {
+            let name = format!("hidraw{suffix}");
+            prop_assert_eq!(is_hidraw_name(&name), !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_digit()));
+            let path = format!("/usb1/1-1:1.2/0003:089D:062F.{index:04X}/hidraw/hidraw{index}");
+            prop_assert!(is_vendor_interface(&path));
+            prop_assert!(!is_vendor_interface(&path.replace(":1.2/", ":1.0/")));
+        }
     }
 }
