@@ -12,7 +12,6 @@ use crate::settings;
 // 2.4 GHz receiver, then the mouse itself on a cable (from the app's config.xml;
 // the wired ID has not been tested on hardware).
 const DEVICE_IDS: [&str; 2] = ["0003:089D:062F", "0003:088D:062E"];
-const INTERFACE_MARKER: &str = ":1.2/";
 const DEV_DIR: &str = "/dev";
 const SYSFS_HIDRAW: &str = "/sys/class/hidraw";
 
@@ -51,8 +50,7 @@ pub fn discover(explicit: Option<&Path>) -> Result<PathBuf, Error> {
         let Ok(target) = fs::canonicalize(entry.path()) else {
             continue;
         };
-        let text = target.to_string_lossy().to_ascii_uppercase();
-        if is_vendor_interface(&text) {
+        if is_vendor_interface(&target.to_string_lossy()) {
             matches.push(PathBuf::from(DEV_DIR).join(entry.file_name()));
         }
     }
@@ -65,7 +63,23 @@ pub fn discover(explicit: Option<&Path>) -> Result<PathBuf, Error> {
 }
 
 fn is_vendor_interface(sysfs_path: &str) -> bool {
-    DEVICE_IDS.iter().any(|id| sysfs_path.contains(id)) && sysfs_path.contains(INTERFACE_MARKER)
+    // Match the end of the canonical device path. An upstream hub can
+    // have its own interface 2 unrelated to this hidraw node.
+    let mut parts = sysfs_path.rsplit('/');
+    let (Some(node), Some("hidraw"), Some(hid), Some(interface)) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    is_hidraw_name(node)
+        && interface.ends_with(":1.2")
+        && hid.split_once('.').is_some_and(|(id, instance)| {
+            DEVICE_IDS
+                .iter()
+                .any(|known| id.eq_ignore_ascii_case(known))
+                && !instance.is_empty()
+                && instance.bytes().all(|b| b.is_ascii_hexdigit())
+        })
 }
 
 /// A hidraw node that sysfs lists as the receiver's settings interface, with
@@ -101,7 +115,7 @@ fn resolve(path: &Path, dev_dir: &Path, sysfs: &Path) -> Result<Node, Error> {
 
     let entry = sysfs.join(name);
     let target = fs::canonicalize(&entry).map_err(|_| rejected("sysfs does not list it"))?;
-    if !is_vendor_interface(&target.to_string_lossy().to_ascii_uppercase()) {
+    if !is_vendor_interface(&target.to_string_lossy()) {
         return Err(rejected(
             "it is not the daWg Slay 50 receiver's settings interface",
         ));
@@ -519,6 +533,15 @@ mod tests {
             "/usb1/1-1:1.2/0003:089D:062F0.0003/hidraw/hidraw7",
         ] {
             assert!(!is_vendor_interface(wrong), "{wrong}");
+        }
+    }
+
+    #[test]
+    fn matches_receiver_and_wired_interface_two() {
+        for id in ["0003:089d:062f", "0003:088D:062E"] {
+            assert!(is_vendor_interface(&format!(
+                "/usb1/1-1:1.2/{id}.000A/hidraw/hidraw11"
+            )));
         }
     }
 }
